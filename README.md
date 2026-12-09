@@ -2,38 +2,55 @@
 
 An [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) bridge for [Boat](https://boat.dev) cloud sandboxes.
 
-Run coding agents (`Claude Code`, `Codex`, `pi`, `OpenCode`, `Prime Agent`, `Kimi Code`, `Mistral Vibe`, `Antigravity`) inside persistent cloud VMs on Boat while streaming replies and tool calls directly into **JetBrains Air** (or any ACP-compatible client).
+Run coding agents (`Claude Code`, `Codex`, `pi`, `OpenCode`, `Prime Agent`, `Kimi Code`, `Mistral Vibe`, `Antigravity`) inside persistent cloud VMs on Boat while streaming replies, unpacked tool outputs, screenshots, and live cost directly into **JetBrains Air** (or any ACP-compatible client).
 
 ## Features
 
 - **Fire-and-forget cloud execution:** the coding agent runs inside the Boat VM, not on your laptop. Closing Air or sleeping your machine leaves the sandbox working; reopening the session replays history via `session/load` and re-attaches live if a turn is still running.
-- **Live streaming:** streams model text deltas (`agent_message_chunk`) and tool calls/results (`tool_call` / `tool_call_update`) over ACP.
+- **Clean live streaming:** streams model text deltas (`agent_message_chunk`), unpacks Boat tool envelopes (`bash_output`, `file_content`, `file_write`) into readable `tool_call` / `tool_call_update` blocks with file `locations`, and supports pasting screenshots (`promptCapabilities.image: true` → uploaded to `~/attachments/`).
 - **Native linked pickers in Air:** switch **Agent** (`Claude Code`, `Codex`, `pi`, `OpenCode`, `Prime Agent`, `Kimi Code`, `Mistral Vibe`, `Antigravity`), **Model** (dynamically filtered for the selected agent, with `✓` on connected credentials), **Reasoning** effort, **Machine Size** (`small` / `default` / `large` / `xlarge`), and **Snapshot** mid-session while keeping conversation memory.
-- **Lazy provisioning & auto-resume:** opening a session costs nothing; the VM boots on the first prompt and resumes automatically if it was stopped/archived.
-- **Steering & cancellation:** sending a message while a turn is running steers the active turn (`boat steer`); clicking Stop cancels only that conversation (`boat interrupt`).
-- **Automatic recovery across all harnesses:**
-  - If an inner harness process dies after idle (e.g. `ACP connection closed` or a broken session), `boat-acp` resets the conversation and retries automatically in the **same sandbox** (keeping all files on disk).
-  - If the sandbox becomes `degraded` / unreachable, `boat-acp` runs `recover()` and retries.
-  - If a sandbox was deleted or its snapshot expired (`404` / `snapshot_data_expired`), `boat-acp` provisions a fresh one automatically.
+- **Discover all cloud sandboxes (`session/list`):** lists both local Air sessions and live Boat sandboxes (including ones started from CLI or GitHub Actions) so you can open and stream any of them directly.
+- **Live cost tracking (`usage_update`):** reports combined Boat VM + AI usage cost after each turn.
+- **Project-aware git workflow:** detects local repository/branch from `cwd`, shares workspace context on first turn, and provides `/push` and `/pull [apply]` to sync patches between your local checkout and the cloud VM.
+- **Steering, cancellation & automatic recovery across all harnesses:**
+  - Sending a message while a turn is running steers it (`boat steer`); Stop cancels only that conversation (`boat interrupt`).
+  - If an inner harness dies after idle (e.g. `ACP connection closed`), `boat-acp` resets the conversation and retries automatically in the **same sandbox** (keeping all files on disk).
+  - If a sandbox becomes `degraded`/unreachable, `boat-acp` runs `recover()` and retries; if deleted/expired (`404` / `snapshot_data_expired`), it provisions a fresh one automatically.
 
 ## Prerequisites
 
 1. **Node.js 22+**
 2. **Boat CLI logged in** (`boat login`), or a `BOAT_API_KEY` environment variable.
    - `boat-acp` automatically reads your existing `boat` CLI session config (`~/Library/Application Support/ascii/boat/config.json` on macOS, `~/.config/ascii/boat/config.json` on Linux).
-3. At least one AI provider configured on [Boat Dashboard → Agents](https://boat.dev/dashboard?tab=agents) (for agent prompts; `/exec` works even without an AI provider).
+3. At least one AI provider configured on [Boat Dashboard → Agents](https://boat.dev/dashboard?tab=agents) (for agent prompts; `/exec` and `/desktop` work even without an AI provider).
 
-## Install
+## Configure in JetBrains Air
+
+### Option 1 — Zero-clone via `npx` (recommended)
+
+Add this to `~/.jetbrains/acp.json`:
+
+```json
+{
+  "agent_servers": {
+    "Boat Cloud": {
+      "command": "npx",
+      "args": ["-y", "github:ignatov/boat-acp"],
+      "env": {
+        "BOAT_TYPE": "large"
+      }
+    }
+  }
+}
+```
+
+### Option 2 — Local clone
 
 ```bash
 git clone https://github.com/ignatov/boat-acp.git
 cd boat-acp
 npm install
 ```
-
-## Configure in JetBrains Air
-
-Add an entry to `~/.jetbrains/acp.json`:
 
 ```json
 {
@@ -59,8 +76,11 @@ Available directly inside the chat:
 | Command | Description |
 | --- | --- |
 | `/agent <id> [model]` | Switch coding agent harness (and optional model) mid-conversation while preserving thread memory |
-| `/status` | Show attached sandbox ID, active agent, state, size, conversation ID, SSH command, and cost |
+| `/status` | Show attached sandbox ID, active agent, local repo, state, size, conversation ID, SSH command, and cost |
 | `/exec <cmd>` | Run a shell command in the cloud sandbox with live-streamed output |
+| `/desktop` | Get a clickable browser URL to the sandbox's Linux desktop |
+| `/push` | Push local uncommitted `git diff HEAD` into the sandbox repository (`~/<repo>`) |
+| `/pull [apply]` | Pull git diff from the sandbox repository as a local patch (pass `apply` to run `git apply` locally) |
 | `/new` | Start a fresh agent conversation in the same sandbox (keeps files on disk) |
 | `/attach <bx_id>` | Attach the current chat to an existing Boat sandbox (replays history & streams live) |
 | `/stop` | Stop and snapshot the current sandbox |

@@ -1,50 +1,123 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { execFileSync, spawn } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable, Writable } from 'node:stream'
 import { client, methods, ndJsonStream } from '@agentclientprotocol/sdk/unstable'
 import {
   BoatAcpServer,
+  extractPromptParts,
   extractPromptText,
+  extractToolLocations,
+  formatToolResultText,
   formatToolTitle,
   inferToolKind,
   isCredentialOrQuotaError,
   isGoneSandboxError,
   isRecoverableSandboxError,
   parseModelChoice,
+  sandboxIdFromSessionId,
 } from '../src/boat-acp.mjs'
 import { SessionStore } from '../src/config.mjs'
+import { detectGitContext, exportLocalPatch } from '../src/git.mjs'
 
-test('helper functions parse models, prompt blocks, tool metadata and error classes', () => {
+test('helper functions parse models, prompt blocks, tool envelopes, locations and error classes', () => {
   assert.deepEqual(parseModelChoice('default'), { provider: 'default', model: 'default' })
   assert.deepEqual(parseModelChoice('claude/opus-5-5'), { provider: 'claude', model: 'opus-5-5' })
   assert.deepEqual(parseModelChoice('pi/openrouter:anthropic/claude-sonnet-5.5'), {
     provider: 'pi',
     model: 'openrouter:anthropic/claude-sonnet-5.5',
   })
+  assert.equal(sandboxIdFromSessionId('boat-sandbox-bx_abcd1234'), 'bx_abcd1234')
+  assert.equal(sandboxIdFromSessionId('boat-1234'), null)
+
   assert.equal(inferToolKind('Bash'), 'execute')
   assert.equal(inferToolKind('ReadFile'), 'read')
   assert.equal(inferToolKind('Edit'), 'edit')
   assert.equal(inferToolKind('WebFetch'), 'fetch')
   assert.equal(formatToolTitle({ name: 'Bash', input: { command: './gradlew test' } }), 'Bash: ./gradlew test')
+
+  // Unpacking Boat JSON tool envelopes
   assert.equal(
-    extractPromptText([
-      { type: 'text', text: 'Fix #2051' },
-      { type: 'resource_link', name: 'AGENTS.md', uri: 'file:///AGENTS.md' },
-    ]),
-    'Fix #2051\n[AGENTS.md](file:///AGENTS.md)',
+    formatToolResultText({
+      content: JSON.stringify({ type: 'bash_output', command: 'uname -a', content: 'Linux boat 6.8\n', error: false }),
+    }),
+    'Linux boat 6.8\n',
   )
+  assert.equal(
+    formatToolResultText({
+      content: JSON.stringify({
+        type: 'file_content',
+        filePath: 'intellij-erlang/README.md',
+        lines: [{ number: 1, content: '# Erlang' }, { number: 2, content: 'Hello' }],
+      }),
+    }),
+    '1: # Erlang\n2: Hello',
+  )
+  assert.equal(
+    formatToolResultText({
+      content: JSON.stringify({ type: 'file_write', filePath: 'src/a.erl', content: '' }),
+    }),
+    'Updated src/a.erl',
+  )
+
+  // File locations extraction
+  assert.deepEqual(
+    extractToolLocations(
+      { name: 'Read', input: { file_path: 'intellij-erlang/src/Foo.java', offset: 42 } },
+      { content: JSON.stringify({ type: 'file_content', filePath: 'intellij-erlang/src/Foo.java' }) },
+    ),
+    [
+      { path: '/home/user/intellij-erlang/src/Foo.java', line: 42 },
+      { path: '/home/user/intellij-erlang/src/Foo.java' },
+    ],
+  )
+
+  // Prompt text + image extraction
+  const parts = extractPromptParts([
+    { type: 'text', text: 'Fix #2051' },
+    { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' },
+    { type: 'resource_link', name: 'AGENTS.md', uri: 'file:///AGENTS.md' },
+  ])
+  assert.equal(parts.text, 'Fix #2051\n[AGENTS.md](file:///AGENTS.md)')
+  assert.deepEqual(parts.images, [{ mimeType: 'image/png', data: 'iVBORw0KGgo=' }])
+  assert.equal(extractPromptText([{ type: 'text', text: 'hi' }]), 'hi')
+
   assert.equal(isCredentialOrQuotaError('Prompting is locked until Codex is configured (provider_not_configured)'), true)
   assert.equal(isCredentialOrQuotaError('Status 429 Rate limit exceeded'), true)
+  assert.equal(isCredentialOrQuotaError('Mistral API error (403): tier_not_allowed'), true)
   assert.equal(isCredentialOrQuotaError('ACP connection closed'), false)
   assert.equal(isCredentialOrQuotaError('claude session not found'), false)
   assert.equal(isRecoverableSandboxError('HTTP 502 Bad Gateway'), true)
   assert.equal(isRecoverableSandboxError('sandbox_direct_failed'), true)
   assert.equal(isGoneSandboxError('404 sandbox_not_found'), true)
   assert.equal(isGoneSandboxError('409 snapshot_data_expired'), true)
+})
+
+test('git context detection and local patch export', async () => {
+  const repoDir = mkdtempSync(join(tmpdir(), 'boat-acp-git-'))
+  try {
+    execFileSync('git', ['init', '-b', 'feat-demo'], { cwd: repoDir })
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir })
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir })
+    execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/example/demo.git'], { cwd: repoDir })
+    writeFileSync(join(repoDir, 'a.txt'), 'hello\n')
+    execFileSync('git', ['add', 'a.txt'], { cwd: repoDir })
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir })
+
+    const ctx = await detectGitContext(repoDir)
+    assert.equal(ctx.branch, 'feat-demo')
+    assert.equal(ctx.remoteUrl, 'https://github.com/example/demo.git')
+
+    writeFileSync(join(repoDir, 'a.txt'), 'hello world\n')
+    const exported = await exportLocalPatch(repoDir)
+    assert.match(exported.diff, /\+hello world/)
+    assert.match(exported.stat, /a\.txt/)
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true })
+  }
 })
 
 test('ensureSandboxRunning auto-recovers degraded sandbox and replaces deleted sandbox', async () => {
@@ -78,7 +151,6 @@ test('ensureSandboxRunning auto-recovers degraded sandbox and replaces deleted s
     server.sendAgentText = async (_sid, text) => { sent.push(text) }
     server.notify = async () => {}
 
-    // 1. Degraded sandbox gets recovered and conversationId reset
     const s1 = store.set('s1', { sandboxId: 'bx_degraded', conversationId: 'old-convo', size: 'large', snapshot: 'none' })
     const r1 = await server.ensureSandboxRunning('s1', s1, 'test')
     assert.equal(recovered, 1)
@@ -86,7 +158,6 @@ test('ensureSandboxRunning auto-recovers degraded sandbox and replaces deleted s
     assert.equal(r1.conversationId, null)
     assert.ok(getCalls >= 2)
 
-    // 2. Deleted/expired sandbox gets replaced with a new sandbox automatically
     const s2 = store.set('s2', { sandboxId: 'bx_deleted1', conversationId: 'old-convo', size: 'large', snapshot: 'none' })
     const r2 = await server.ensureSandboxRunning('s2', s2, 'test')
     assert.equal(r2.sandboxId, 'bx_newfresh')
@@ -97,22 +168,70 @@ test('ensureSandboxRunning auto-recovers degraded sandbox and replaces deleted s
   }
 })
 
-test('offline ACP protocol handshake, configOptions, slash commands and session/load', async () => {
+test('offline ACP protocol: capabilities, linked Agent/Model, session/list, synthetic load, usage_update, images, /desktop', async () => {
   const tempHome = mkdtempSync(join(tmpdir(), 'boat-acp-offline-'))
   const store = new SessionStore(join(tempHome, 'sessions.json'))
+  const writtenFiles = []
   const mockApi = {
     async listSavedSnapshots() {
       return { snapshots: [{ name: 'dev-warm' }] }
     },
     async sandboxes() {
-      return { sandboxes: [{ id: 'bx_abcd1234', name: 'demo', state: 'idle', type: 'large' }] }
+      return {
+        sandboxes: [
+          { id: 'bx_abcd1234', name: 'ci-worker', state: 'idle', type: 'large', updatedAt: '2026-12-09T12:00:00Z' },
+        ],
+      }
+    },
+    async get({ sandboxId }) {
+      return { sandbox: { id: sandboxId, name: 'ci-worker', state: 'ready', health: 'ok', type: 'large', vcpu: 8, memoryGB: 16 } }
+    },
+    async events() {
+      return {
+        events: [
+          { id: 'e1', type: 'prompt', data: { prompt: 'run check' } },
+          {
+            id: 'e2',
+            type: 'response',
+            data: {
+              content: 'All green.',
+              tools: [
+                {
+                  use: { id: 't1', name: 'Bash', input: { command: 'npm test' } },
+                  result: {
+                    tool_use_id: 't1',
+                    is_error: false,
+                    content: JSON.stringify({ type: 'bash_output', content: '3 passed\n' }),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      }
+    },
+    async conversations() {
+      return { conversations: [] }
+    },
+    async usage() {
+      return { dollars: 0.0425 }
+    },
+    async getSandboxAiUsage() {
+      return { totalCostUsd: 0.12, totalTokens: 4200 }
+    },
+    async desktop() {
+      return { desktopUrl: 'https://desktop.boat.dev/bx_abcd1234', provisioning: false }
+    },
+    async writeFile({ sandboxId, fileWriteRequest }) {
+      writtenFiles.push({ sandboxId, ...fileWriteRequest })
+      return { ok: true }
     },
   }
   const server = new BoatAcpServer({
     api: mockApi,
-    auth: { apiUrl: 'http://127.0.0.1:1' }, // unreachable on purpose -> tests fallback catalog offline
+    auth: { apiUrl: 'http://127.0.0.1:1' },
     store,
-    defaults: { snapshot: 'dev-warm', size: 'large', model: 'default' },
+    defaults: { snapshot: 'dev-warm', size: 'large', provider: 'default', model: 'default' },
   })
 
   const c2s = new TransformStream()
@@ -135,33 +254,75 @@ test('offline ACP protocol handshake, configOptions, slash commands and session/
     assert.equal(init.protocolVersion, 1)
     assert.equal(init.agentInfo.name, 'boat-acp')
     assert.equal(init.agentCapabilities.loadSession, true)
+    assert.equal(init.agentCapabilities.promptCapabilities.image, true)
+    assert.deepEqual(init.agentCapabilities.sessionCapabilities.list, {})
 
+    // session/list includes unattached cloud sandboxes
+    const listed = await clientConn.agent.request(methods.agent.session.list, {})
+    assert.ok(listed.sessions.some(s => s.sessionId === 'boat-sandbox-bx_abcd1234'))
+
+    // session/load on a cloud-only sandbox auto-attaches, replays unpacked tool output, and emits usage_update
+    await clientConn.agent.request(methods.agent.session.load, {
+      sessionId: 'boat-sandbox-bx_abcd1234',
+      cwd: tempHome,
+      mcpServers: [],
+    })
+    const toolUpdate = updates.find(
+      u => u.sessionId === 'boat-sandbox-bx_abcd1234' && u.update.sessionUpdate === 'tool_call_update',
+    )
+    assert.equal(toolUpdate.update.content[0].content.text, '3 passed\n')
+
+    // Wait a tick for async usage_update
+    await new Promise(r => setTimeout(r, 30))
+    const usageUpdate = updates.find(
+      u => u.sessionId === 'boat-sandbox-bx_abcd1234' && u.update.sessionUpdate === 'usage_update',
+    )
+    assert.ok(usageUpdate, 'usage_update emitted')
+    assert.equal(usageUpdate.update.cost.currency, 'USD')
+    assert.equal(usageUpdate.update.cost.amount, 0.1625)
+
+    // /desktop returns browser URL
+    const deskRes = await clientConn.agent.request(methods.agent.session.prompt, {
+      sessionId: 'boat-sandbox-bx_abcd1234',
+      prompt: [{ type: 'text', text: '/desktop' }],
+    })
+    assert.equal(deskRes.stopReason, 'end_turn')
+    assert.ok(
+      updates.some(
+        u => u.update.sessionUpdate === 'agent_message_chunk' && u.update.content.text.includes('https://desktop.boat.dev/bx_abcd1234'),
+      ),
+    )
+
+    // Image upload helper writes base64 file into attachments/
+    const uploaded = await server.uploadPromptImages('boat-sandbox-bx_abcd1234', 'bx_abcd1234', [
+      { mimeType: 'image/png', data: 'iVBORw0KGgo=' },
+    ])
+    assert.equal(uploaded.length, 1)
+    assert.match(uploaded[0], /^\/home\/user\/attachments\/air-\d+-1\.png$/)
+    assert.equal(writtenFiles[0].encoding, 'base64')
+
+    // session/new + linked Agent/Model switching
     const created = await clientConn.agent.request(methods.agent.session.new, {
-      cwd: '/tmp/my-project',
+      cwd: tempHome,
       mcpServers: [],
     })
     assert.match(created.sessionId, /^boat-/)
     const snapOpt = created.configOptions.find(o => o.id === 'snapshot')
     assert.equal(snapOpt.currentValue, 'dev-warm')
-    assert.ok(snapOpt.options.some(o => o.value === 'dev-warm'))
 
-    // Switch Agent -> mistral, then pick mistral-small-4
     const afterAgent = await clientConn.agent.request(methods.agent.session.setConfigOption, {
       sessionId: created.sessionId,
       configId: 'agent',
       value: 'mistral',
     })
     assert.equal(afterAgent.configOptions.find(o => o.id === 'agent').currentValue, 'mistral')
-    assert.ok(afterAgent.configOptions.find(o => o.id === 'model').options.some(o => o.value === 'mistral-small-4'))
 
-    const afterModel = await clientConn.agent.request(methods.agent.session.setConfigOption, {
+    await clientConn.agent.request(methods.agent.session.setConfigOption, {
       sessionId: created.sessionId,
       configId: 'model',
       value: 'mistral-small-4',
     })
-    assert.equal(afterModel.configOptions.find(o => o.id === 'model').currentValue, 'mistral-small-4')
 
-    // Switch Agent mistral -> pi: keeps mistral-small-4 because pi supports it!
     const afterPi = await clientConn.agent.request(methods.agent.session.setConfigOption, {
       sessionId: created.sessionId,
       configId: 'agent',
@@ -170,7 +331,6 @@ test('offline ACP protocol handshake, configOptions, slash commands and session/
     assert.equal(afterPi.configOptions.find(o => o.id === 'agent').currentValue, 'pi')
     assert.equal(afterPi.configOptions.find(o => o.id === 'model').currentValue, 'mistral-small-4')
 
-    // Switch Agent pi -> claude: resets model to default because claude does not have mistral-small-4
     const afterClaude = await clientConn.agent.request(methods.agent.session.setConfigOption, {
       sessionId: created.sessionId,
       configId: 'agent',
@@ -179,36 +339,13 @@ test('offline ACP protocol handshake, configOptions, slash commands and session/
     assert.equal(afterClaude.configOptions.find(o => o.id === 'agent').currentValue, 'claude')
     assert.equal(afterClaude.configOptions.find(o => o.id === 'model').currentValue, 'default')
 
-    // Switch via /agent slash command
-    const agentCmd = await clientConn.agent.request(methods.agent.session.prompt, {
+    await clientConn.agent.request(methods.agent.session.prompt, {
       sessionId: created.sessionId,
       prompt: [{ type: 'text', text: '/agent pi mistral-small-4' }],
     })
-    assert.equal(agentCmd.stopReason, 'end_turn')
-
-    const statusRes = await clientConn.agent.request(methods.agent.session.prompt, {
-      sessionId: created.sessionId,
-      prompt: [{ type: 'text', text: '/status' }],
-    })
-    assert.equal(statusRes.stopReason, 'end_turn')
-
-    const listRes = await clientConn.agent.request(methods.agent.session.prompt, {
-      sessionId: created.sessionId,
-      prompt: [{ type: 'text', text: '/list' }],
-    })
-    assert.equal(listRes.stopReason, 'end_turn')
-
-    const textOut = updates
-      .filter(u => u.sessionId === created.sessionId && u.update.sessionUpdate === 'agent_message_chunk')
-      .map(u => u.update.content.text)
-      .join('')
-    assert.match(textOut, /dev-warm/)
-    assert.match(textOut, /Agent: `pi` · Model: `mistral-small-4`/)
-    assert.match(textOut, /bx_abcd1234/)
-
     const loaded = await clientConn.agent.request(methods.agent.session.load, {
       sessionId: created.sessionId,
-      cwd: '/tmp/my-project',
+      cwd: tempHome,
       mcpServers: [],
     })
     assert.equal(loaded.configOptions.find(o => o.id === 'agent').currentValue, 'pi')

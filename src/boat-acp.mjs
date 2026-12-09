@@ -3,9 +3,11 @@ import { basename } from 'node:path'
 import { agent, methods, RequestError } from '@agentclientprotocol/sdk/unstable'
 import {
   ResponseError,
+  execCommand,
   streamCommand,
   streamEvents,
   streamPrompt,
+  waitForDesktop,
   waitUntilReady,
 } from '@boatdev/sdk'
 import {
@@ -18,13 +20,20 @@ import {
   fetchAgentCatalog,
   fetchSnapshotOptions,
 } from './config.mjs'
+import { detectGitContext, exportLocalPatch, handlePulledPatch } from './git.mjs'
+import { extractToolLocations, formatToolResultText, formatToolTitle, inferToolKind } from './tools.mjs'
 
-const VERSION = '0.2.0'
+export { extractToolLocations, formatToolResultText, formatToolTitle, inferToolKind }
+
+const VERSION = '0.3.0'
 
 const AVAILABLE_COMMANDS = [
   { name: 'agent', description: 'Switch coding agent harness and optional model (keeps thread)', input: { hint: '<claude|codex|pi|opencode|prime|kimi|mistral|antigravity> [model]' } },
-  { name: 'status', description: 'Show Boat sandbox status, active agent, SSH command, and cost' },
+  { name: 'status', description: 'Show Boat sandbox status, active agent, repo, SSH command, and cost' },
   { name: 'exec', description: 'Run a shell command in the cloud sandbox', input: { hint: '<command>' } },
+  { name: 'desktop', description: 'Get a browser link to the cloud sandbox Linux desktop' },
+  { name: 'push', description: 'Push local uncommitted git changes into the sandbox repository' },
+  { name: 'pull', description: 'Pull git changes from the sandbox as a local patch (pass "apply" to apply)', input: { hint: '[apply]' } },
   { name: 'new', description: 'Start a fresh agent conversation in the same sandbox' },
   { name: 'attach', description: 'Attach this chat to an existing Boat sandbox ID', input: { hint: '<bx_xxxxxxxx>' } },
   { name: 'stop', description: 'Stop and snapshot the current Boat sandbox' },
@@ -33,43 +42,37 @@ const AVAILABLE_COMMANDS = [
   { name: 'list', description: 'List your Boat sandboxes' },
 ]
 
-/** Maps a Boat tool name to an ACP ToolKind. */
-export function inferToolKind(name = '') {
-  const n = String(name).toLowerCase()
-  if (/(bash|shell|exec|terminal|command|run)/.test(n)) return 'execute'
-  if (/(read|view|cat|glob|find|grep|search|list|ls)/.test(n)) return 'read'
-  if (/(edit|write|patch|replace|create|delete|mv|rm)/.test(n)) return 'edit'
-  if (/(fetch|http|web|browse|url|curl)/.test(n)) return 'fetch'
-  return 'other'
-}
-
-/** Builds a short human-readable title for a Boat tool_use entry. */
-export function formatToolTitle(use) {
-  const name = use?.name || 'Tool'
-  const input = use?.input && typeof use.input === 'object' ? use.input : null
-  if (!input) return name
-  const detail = input.command || input.cmd || input.path || input.file_path || input.pattern || input.query || input.url
-  if (typeof detail === 'string' && detail.trim()) {
-    const line = detail.trim().split('\n')[0]
-    const short = line.length > 72 ? `${line.slice(0, 71)}…` : line
-    return `${name}: ${short}`
+/** Extracts plain text and image attachments from an ACP prompt content array. */
+export function extractPromptParts(prompt) {
+  if (!Array.isArray(prompt)) return { text: '', images: [] }
+  const textParts = []
+  const images = []
+  for (const block of prompt) {
+    if (block?.type === 'text' && block.text) {
+      textParts.push(block.text)
+    } else if (block?.type === 'resource_link') {
+      textParts.push(`[${block.name ?? block.uri}](${block.uri ?? ''})`)
+    } else if (block?.type === 'resource' && block.resource?.text) {
+      textParts.push(block.resource.text)
+    } else if (block?.type === 'image' && typeof block.data === 'string' && block.data.length > 0) {
+      images.push({ data: block.data, mimeType: block.mimeType || 'image/png' })
+    }
   }
-  return name
+  return { text: textParts.join('\n').trim(), images }
 }
 
-/** Extracts plain text from an ACP prompt content array. */
+/** Backwards-compatible text-only helper. */
 export function extractPromptText(prompt) {
-  if (!Array.isArray(prompt)) return ''
-  return prompt
-    .map(block => {
-      if (block?.type === 'text') return block.text ?? ''
-      if (block?.type === 'resource_link') return `[${block.name ?? block.uri}](${block.uri ?? ''})`
-      if (block?.type === 'resource' && block.resource?.text) return block.resource.text
-      return ''
-    })
-    .filter(Boolean)
-    .join('\n')
-    .trim()
+  return extractPromptParts(prompt).text
+}
+
+function extensionForMime(mimeType = '') {
+  const m = String(mimeType).toLowerCase()
+  if (m.includes('jpeg') || m.includes('jpg')) return 'jpg'
+  if (m.includes('webp')) return 'webp'
+  if (m.includes('gif')) return 'gif'
+  if (m.includes('svg')) return 'svg'
+  return 'png'
 }
 
 /** Parses legacy `provider/model` string into `{ provider, model }`. */
@@ -132,16 +135,15 @@ export async function formatBoatError(error) {
   return error?.message || String(error)
 }
 
-/** Normalizes a Boat tool result into plain text for ACP tool_call_update content. */
-function formatToolResultText(result) {
-  if (!result) return ''
-  const raw = result.content ?? result.output ?? result
-  if (typeof raw === 'string') return raw
-  try {
-    return JSON.stringify(raw, null, 2)
-  } catch {
-    return String(raw)
-  }
+/** Extracts sandbox ID from a synthetic `boat-sandbox-bx_xxxxxxxx` session ID, else null. */
+export function sandboxIdFromSessionId(sessionId) {
+  const m = typeof sessionId === 'string' && /^boat-sandbox-(bx_[a-z0-9]{8})$/.exec(sessionId)
+  return m ? m[1] : null
+}
+
+/** Safely quotes a string for POSIX single-quoted shell usage. */
+function shQuote(str) {
+  return `'${String(str).replace(/'/g, `'\\''`)}'`
 }
 
 export class BoatAcpServer {
@@ -186,17 +188,23 @@ export class BoatAcpServer {
           agentInfo: { name: 'boat-acp', title: 'Boat Cloud', version: VERSION },
           agentCapabilities: {
             loadSession: true,
-            promptCapabilities: { image: false },
-            sessionCapabilities: { close: {} },
+            promptCapabilities: { image: true },
+            sessionCapabilities: { list: {}, close: {} },
           },
           authMethods: [],
         }
       })
+      .onRequest(methods.agent.session.list, async ctx => {
+        const filterCwd = ctx.params?.cwd || null
+        return { sessions: await this.listSessions(filterCwd) }
+      })
       .onRequest(methods.agent.session.new, async ctx => {
         await this.refreshCatalog()
         const sessionId = `boat-${randomUUID()}`
-        const cwd = ctx.params?.cwd || ''
+        const cwd = ctx.params?.cwd || process.cwd()
+        const gitContext = await detectGitContext(cwd)
         const defaultSnap = this.resolveDefaultSnapshot()
+        const label = gitContext?.repoName || (cwd ? basename(cwd) : '')
         const session = this.store.set(sessionId, {
           sandboxId: null,
           conversationId: null,
@@ -206,7 +214,9 @@ export class BoatAcpServer {
           size: this.defaults.size,
           snapshot: defaultSnap,
           cwd,
-          title: cwd ? `Boat · ${basename(cwd)}` : 'Boat Cloud',
+          gitContext,
+          contextHintSent: false,
+          title: label ? `Boat · ${label}` : 'Boat Cloud',
           createdAt: new Date().toISOString(),
         })
         queueMicrotask(() => {
@@ -218,13 +228,45 @@ export class BoatAcpServer {
       .onRequest(methods.agent.session.load, async ctx => {
         await this.refreshCatalog()
         const sessionId = ctx.params?.sessionId
-        const session = normalizeSession(this.store.get(sessionId))
+        let session = normalizeSession(this.store.get(sessionId))
         if (!session) {
-          throw RequestError.invalidParams(`Unknown Boat session: ${sessionId}`)
+          // Allow loading any cloud Boat sandbox exposed via session/list (`boat-sandbox-bx_xxxxxxxx`)
+          const syntheticSandboxId = sandboxIdFromSessionId(sessionId)
+          if (!syntheticSandboxId) {
+            throw RequestError.invalidParams(`Unknown Boat session: ${sessionId}`)
+          }
+          const cwd = ctx.params?.cwd || process.cwd()
+          const gitContext = await detectGitContext(cwd)
+          let title = `Boat · ${syntheticSandboxId}`
+          let size = this.defaults.size
+          try {
+            const info = await this.api.get({ sandboxId: syntheticSandboxId })
+            const sb = info?.sandbox || info
+            if (sb?.name) title = `${sb.name} (${syntheticSandboxId})`
+            if (sb?.type) size = sb.type
+          } catch {
+            // keep defaults
+          }
+          session = this.store.set(sessionId, {
+            sandboxId: syntheticSandboxId,
+            conversationId: null,
+            provider: this.defaults.provider,
+            model: this.defaults.model,
+            thinking: this.defaults.thinking,
+            size,
+            snapshot: this.resolveDefaultSnapshot(),
+            cwd,
+            gitContext,
+            contextHintSent: true,
+            title,
+            createdAt: new Date().toISOString(),
+          })
+        } else {
+          this.store.set(sessionId, session)
         }
-        this.store.set(sessionId, session)
         if (session.sandboxId) {
           await this.replayHistory(sessionId, session)
+          this.emitUsageUpdate(sessionId, session.sandboxId).catch(() => {})
           this.attachBackgroundIfRunning(sessionId, session).catch(() => {})
         }
         queueMicrotask(() => {
@@ -243,9 +285,9 @@ export class BoatAcpServer {
         const sessionId = ctx.params?.sessionId
         const session = normalizeSession(this.store.get(sessionId))
         if (!session) throw RequestError.invalidParams(`Unknown Boat session: ${sessionId}`)
-        const text = extractPromptText(ctx.params?.prompt)
-        if (!text) return { stopReason: 'end_turn' }
-        return await this.handlePrompt(sessionId, session, text)
+        const parts = extractPromptParts(ctx.params?.prompt)
+        if (!parts.text && parts.images.length === 0) return { stopReason: 'end_turn' }
+        return await this.handlePrompt(sessionId, session, parts)
       })
       .onNotification(methods.agent.session.cancel, async ctx => {
         const sessionId = ctx.params?.sessionId
@@ -262,6 +304,44 @@ export class BoatAcpServer {
         }
         return {}
       })
+  }
+
+  /** Combines locally tracked ACP sessions and live Boat cloud sandboxes for `session/list`. */
+  async listSessions(filterCwd = null) {
+    const result = []
+    const knownSandboxIds = new Set()
+
+    for (const rec of this.store.all()) {
+      const cwd = rec.cwd || process.cwd()
+      if (filterCwd && cwd !== filterCwd) continue
+      if (rec.sandboxId) knownSandboxIds.add(rec.sandboxId)
+      result.push({
+        sessionId: rec.sessionId,
+        cwd,
+        title: rec.title || (rec.sandboxId ? `Boat (${rec.sandboxId})` : 'Boat Cloud'),
+        updatedAt: rec.updatedAt || rec.createdAt || new Date().toISOString(),
+      })
+    }
+
+    if (this.api?.sandboxes) {
+      try {
+        const res = await this.api.sandboxes({ limit: 50 })
+        for (const sb of res?.sandboxes || []) {
+          if (!sb?.id || knownSandboxIds.has(sb.id)) continue
+          result.push({
+            sessionId: `boat-sandbox-${sb.id}`,
+            cwd: filterCwd || process.cwd(),
+            title: `${sb.name || sb.id} (${sb.id} · ${sb.state || 'cloud'})`,
+            updatedAt: sb.updatedAt || sb.createdAt || new Date().toISOString(),
+          })
+        }
+      } catch {
+        // ignore listing errors
+      }
+    }
+
+    result.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
+    return result
   }
 
   findAgent(providerId) {
@@ -293,7 +373,6 @@ export class BoatAcpServer {
       })
     }
     if (configId === 'model') {
-      // Support both bare model id and legacy `provider/model` values
       if (typeof value === 'string' && value.includes('/') && !value.includes(':')) {
         const parsed = parseModelChoice(value)
         return this.store.update(sessionId, { provider: parsed.provider, model: parsed.model })
@@ -439,6 +518,53 @@ export class BoatAcpServer {
     })
   }
 
+  /** Fetches VM + AI cost from Boat and emits ACP `usage_update` so Air shows live cost in the sidebar. */
+  async emitUsageUpdate(sessionId, sandboxId) {
+    if (!sandboxId || !this.api) return
+    try {
+      const [vmUsage, aiUsage] = await Promise.all([
+        this.api.usage ? this.api.usage({ sandboxId }).catch(() => null) : null,
+        this.api.getSandboxAiUsage ? this.api.getSandboxAiUsage({ sandboxId }).catch(() => null) : null,
+      ])
+      const vmDollars = Number(vmUsage?.dollars ?? 0) || 0
+      const aiDollars = Number(aiUsage?.totalCostUsd ?? aiUsage?.dollars ?? aiUsage?.costUsd ?? 0) || 0
+      const totalDollars = Number((vmDollars + aiDollars).toFixed(4))
+      const tokensUsed = Number(aiUsage?.totalTokens ?? aiUsage?.inputTokens ?? 0) || 0
+      if (totalDollars > 0 || tokensUsed > 0) {
+        await this.notify(sessionId, {
+          sessionUpdate: 'usage_update',
+          used: tokensUsed,
+          size: 200000,
+          cost: { amount: totalDollars, currency: 'USD' },
+        })
+      }
+    } catch {
+      // best-effort usage reporting
+    }
+  }
+
+  /** Uploads ACP image attachments into `/home/user/attachments/` inside the sandbox. */
+  async uploadPromptImages(sessionId, sandboxId, images) {
+    if (!images?.length || !this.api?.writeFile) return []
+    const uploadedPaths = []
+    const stamp = Date.now()
+    for (let i = 0; i < images.length; i++) {
+      const img = images[i]
+      const ext = extensionForMime(img.mimeType)
+      const relPath = `attachments/air-${stamp}-${i + 1}.${ext}`
+      try {
+        await this.api.writeFile({
+          sandboxId,
+          fileWriteRequest: { path: relPath, content: img.data, encoding: 'base64' },
+        })
+        uploadedPaths.push(`/home/user/${relPath}`)
+      } catch (err) {
+        await this.sendAgentText(sessionId, `*(Failed to upload image #${i + 1}: ${await formatBoatError(err)})*\n`)
+      }
+    }
+    return uploadedPaths
+  }
+
   /** Ensures the session has a running Boat sandbox (creates, resumes, recovers, or replaces if gone). */
   async ensureSandboxRunning(sessionId, session, firstPromptHint = '') {
     if (session.sandboxId) {
@@ -476,7 +602,7 @@ export class BoatAcpServer {
         const msg = await formatBoatError(err)
         if (isGoneSandboxError(msg)) {
           await this.sendAgentText(sessionId, `Previous sandbox \`${oldId}\` is no longer available (${msg}) — creating a fresh one…\n`)
-          session = this.store.update(sessionId, { sandboxId: null, conversationId: null })
+          session = this.store.update(sessionId, { sandboxId: null, conversationId: null, contextHintSent: false })
         } else if (isRecoverableSandboxError(msg)) {
           await this.sendAgentText(sessionId, `Sandbox \`${oldId}\` did not answer (${msg}) — recovering…\n`)
           await this.api.recover({ sandboxId: oldId })
@@ -490,7 +616,7 @@ export class BoatAcpServer {
       }
     }
 
-    const baseName = session.cwd ? basename(session.cwd) : 'air'
+    const baseName = session.gitContext?.repoName || (session.cwd ? basename(session.cwd) : 'air')
     const shortHint = firstPromptHint
       .replace(/[^a-zA-Z0-9_-]+/g, '-')
       .replace(/^-+|-+$/g, '')
@@ -526,10 +652,13 @@ export class BoatAcpServer {
     return updated
   }
 
-  async handlePrompt(sessionId, session, text) {
+  async handlePrompt(sessionId, session, parts) {
+    const rawText = parts.text
+    const images = parts.images || []
+
     // Handle built-in slash commands first
-    if (text.startsWith('/')) {
-      const handled = await this.handleSlashCommand(sessionId, session, text)
+    if (rawText.startsWith('/') && images.length === 0) {
+      const handled = await this.handleSlashCommand(sessionId, session, rawText)
       if (handled) return { stopReason: 'end_turn' }
     }
 
@@ -537,10 +666,15 @@ export class BoatAcpServer {
     const active = this.activeTurns.get(sessionId)
     if (active && session.sandboxId) {
       try {
+        const uploaded = await this.uploadPromptImages(sessionId, session.sandboxId, images)
+        const steerMessage = [
+          rawText,
+          ...uploaded.map(p => `[Attached image saved at ${p}]`),
+        ].filter(Boolean).join('\n')
         await this.api.steer({
           sandboxId: session.sandboxId,
           conversation: session.conversationId || undefined,
-          steerRequest: { message: text },
+          steerRequest: { message: steerMessage },
         })
         await this.sendAgentText(sessionId, `\n*(Steered running turn in \`${session.sandboxId}\`)*\n`)
         return { stopReason: 'end_turn' }
@@ -556,21 +690,42 @@ export class BoatAcpServer {
     this.activeTurns.set(sessionId, { abort, sandboxId: session.sandboxId, conversationId: session.conversationId })
 
     try {
-      session = await this.ensureSandboxRunning(sessionId, session, text)
+      session = await this.ensureSandboxRunning(sessionId, session, rawText)
       this.activeTurns.set(sessionId, { abort, sandboxId: session.sandboxId, conversationId: session.conversationId })
+
+      const uploadedPaths = await this.uploadPromptImages(sessionId, session.sandboxId, images)
+      if (uploadedPaths.length > 0) {
+        await this.sendAgentText(sessionId, `*(Uploaded ${uploadedPaths.length} attachment(s) to \`~/attachments/\`)*\n\n`)
+      }
+
+      // On the first prompt of a new session, include a brief non-intrusive git context hint if detected from cwd
+      const promptChunks = []
+      if (!session.contextHintSent && session.gitContext?.repoName) {
+        const g = session.gitContext
+        promptChunks.push(
+          `[Local workspace context: repository \`${g.repoName}\`${g.branch ? ` (branch \`${g.branch}\`)` : ''}${g.remoteUrl ? `, remote \`${g.remoteUrl}\`` : ''}. Check \`~/${g.repoName}\` inside this sandbox first.]`,
+        )
+        session = this.store.update(sessionId, { contextHintSent: true })
+      }
+      if (rawText) promptChunks.push(rawText)
+      for (const p of uploadedPaths) {
+        promptChunks.push(`[Attached image saved at ${p} — inspect it if relevant to the request]`)
+      }
+      const finalPromptText = promptChunks.join('\n\n')
 
       const provider = session.provider && session.provider !== 'default' ? session.provider : undefined
       const model = session.model && session.model !== 'default' ? session.model : undefined
       const reasoningEffort = session.thinking && session.thinking !== 'default' ? session.thinking : undefined
+
       const runTurn = async useNewConversation => {
         const promptReq = {
-          prompt: text,
+          prompt: finalPromptText,
           ...(provider ? { provider } : {}),
           ...(model ? { model } : {}),
           ...(reasoningEffort ? { reasoningEffort } : {}),
           ...(!useNewConversation && session.conversationId ? { conversationId: session.conversationId } : { _new: true }),
         }
-        const toolStates = new Map() // toolCallId -> { started: boolean, completed: boolean }
+        const toolStates = new Map()
         let finalStatus = 'finished'
         let failedError = null
         let sawOutput = false
@@ -620,7 +775,7 @@ export class BoatAcpServer {
           if (isGoneSandboxError(msg)) {
             await this.sendAgentText(sessionId, `*(Sandbox \`${session.sandboxId}\` is gone — creating a fresh one…)*\n\n`)
             session = this.store.update(sessionId, { sandboxId: null, conversationId: null })
-            session = await this.ensureSandboxRunning(sessionId, session, text)
+            session = await this.ensureSandboxRunning(sessionId, session, rawText)
             this.activeTurns.set(sessionId, { abort, sandboxId: session.sandboxId, conversationId: null })
             return await runTurn(true)
           }
@@ -635,9 +790,6 @@ export class BoatAcpServer {
           throw err
         }
 
-        // Universal harness recovery (works for Claude, Codex, pi, OpenCode, Prime, Kimi, Mistral Vibe, Antigravity):
-        // if continuing an existing conversation failed before producing output for a non-auth/non-quota reason,
-        // start a fresh conversation in the SAME sandbox (keeping all files on disk).
         if (
           hadConvo &&
           !result.sawOutput &&
@@ -654,7 +806,6 @@ export class BoatAcpServer {
           result = await runTurn(true)
         }
 
-        // If even a fresh conversation failed with a sandbox/agent-server error before output, recover the sandbox once.
         if (
           !result.sawOutput &&
           result.failedError &&
@@ -681,6 +832,7 @@ export class BoatAcpServer {
         await this.sendAgentText(sessionId, `\nError: ${result.failedError}\n`)
       }
 
+      await this.emitUsageUpdate(sessionId, session.sandboxId)
       return { stopReason: result.finalStatus === 'interrupted' ? 'cancelled' : 'end_turn' }
     } catch (error) {
       if (abort.signal.aborted) {
@@ -700,7 +852,7 @@ export class BoatAcpServer {
     }
   }
 
-  /** Emits ACP tool_call / tool_call_update notifications for Boat response event tools. */
+  /** Emits ACP tool_call / tool_call_update notifications with unpacked content & file locations. */
   async emitEventTools(sessionId, ev, toolStates) {
     const tools = ev?.data?.tools
     if (!Array.isArray(tools) || tools.length === 0) return
@@ -714,6 +866,7 @@ export class BoatAcpServer {
         state = { started: false, completed: false }
         toolStates.set(toolCallId, state)
       }
+      const locations = extractToolLocations(use, result)
       if (!state.started) {
         state.started = true
         await this.notify(sessionId, {
@@ -724,6 +877,7 @@ export class BoatAcpServer {
           kind: inferToolKind(use?.name),
           status: result ? (result.is_error ? 'failed' : 'completed') : 'in_progress',
           rawInput: use?.input ?? undefined,
+          ...(locations.length > 0 ? { locations } : {}),
         })
       }
       if (result && !state.completed) {
@@ -734,6 +888,7 @@ export class BoatAcpServer {
           toolCallId,
           status: result.is_error ? 'failed' : 'completed',
           rawOutput: result,
+          ...(locations.length > 0 ? { locations } : {}),
           ...(text ? { content: [{ type: 'content', content: { type: 'text', text: text.slice(0, 16000) } }] } : {}),
         })
       }
@@ -799,6 +954,7 @@ export class BoatAcpServer {
         } else if (frame.type === 'event' && frame.event) {
           await this.emitEventTools(sessionId, frame.event, toolStates)
         } else if (frame.type === 'done') {
+          await this.emitUsageUpdate(sessionId, session.sandboxId)
           break
         }
       }
@@ -868,37 +1024,157 @@ export class BoatAcpServer {
     }
 
     if (cmd === '/status') {
+      const repoLine = session.gitContext?.repoName
+        ? `- Local repo: \`${session.gitContext.repoName}\`${session.gitContext.branch ? ` (\`${session.gitContext.branch}\`)` : ''}\n`
+        : ''
       if (!session.sandboxId) {
         await this.sendAgentText(
           sessionId,
           `No sandbox started yet for this chat.\n` +
           `- Agent: \`${session.provider}\` · Model: \`${session.model}\`\n` +
           `- Size: \`${session.size}\`\n` +
-          `- Snapshot: \`${session.snapshot}\`\n\n` +
-          `Send any prompt or \`/exec <cmd>\` to start one, or \`/attach <bx_id>\` to connect to an existing sandbox.\n`,
+          `- Snapshot: \`${session.snapshot}\`\n` +
+          repoLine +
+          `\nSend any prompt or \`/exec <cmd>\` to start one, or \`/attach <bx_id>\` to connect to an existing sandbox.\n`,
         )
         return true
       }
       try {
-        const [info, usage] = await Promise.all([
+        const [info, usage, aiUsage] = await Promise.all([
           this.api.get({ sandboxId: session.sandboxId }),
-          this.api.usage({ sandboxId: session.sandboxId }).catch(() => null),
+          this.api.usage ? this.api.usage({ sandboxId: session.sandboxId }).catch(() => null) : null,
+          this.api.getSandboxAiUsage ? this.api.getSandboxAiUsage({ sandboxId: session.sandboxId }).catch(() => null) : null,
         ])
         const sb = info?.sandbox || info
-        const dollars = usage?.dollars != null ? `$${Number(usage.dollars).toFixed(4)}` : 'n/a'
+        const vmDollars = usage?.dollars != null ? `$${Number(usage.dollars).toFixed(4)}` : 'n/a'
+        const aiDollars = aiUsage?.totalCostUsd != null ? ` · AI: $${Number(aiUsage.totalCostUsd).toFixed(4)}` : ''
+        await this.emitUsageUpdate(sessionId, session.sandboxId)
         await this.sendAgentText(
           sessionId,
           `**Boat sandbox \`${session.sandboxId}\`**\n` +
           `- Agent: \`${session.provider}\` · Model: \`${session.model}\`\n` +
           `- State: \`${sb?.state}\`\n` +
           `- Machine: \`${sb?.type}\` (${sb?.vcpu ?? '?'} vCPU, ${sb?.memoryGB ?? '?'} GB RAM)\n` +
+          repoLine +
           `- Conversation: \`${session.conversationId || 'none yet'}\`\n` +
-          `- Cost so far: \`${dollars}\`\n` +
+          `- Cost: VM \`${vmDollars}\`${aiDollars}\n` +
           `- SSH: \`boat ssh ${session.sandboxId}\`\n` +
           `- Dashboard: ${this.auth.apiUrl}/dashboard\n`,
         )
       } catch (err) {
         await this.sendAgentText(sessionId, `Failed to get status: ${await formatBoatError(err)}\n`)
+      }
+      return true
+    }
+
+    if (cmd === '/desktop') {
+      try {
+        session = await this.ensureSandboxRunning(sessionId, session, 'desktop')
+        await this.sendAgentText(sessionId, `Opening desktop stream for \`${session.sandboxId}\`…\n`)
+        const desk = await waitForDesktop(this.api, session.sandboxId, { timeoutMs: 60000 })
+        const url = desk?.url || desk?.desktopUrl || desk?.desktop?.url
+        if (url) {
+          await this.sendAgentText(sessionId, `**Desktop URL:** ${url}\n`)
+        } else {
+          await this.sendAgentText(sessionId, `Desktop is ready — open it on [Boat Dashboard](${this.auth.apiUrl}/dashboard).\n`)
+        }
+      } catch (err) {
+        await this.sendAgentText(sessionId, `Failed to open desktop: ${await formatBoatError(err)}\n`)
+      }
+      return true
+    }
+
+    if (cmd === '/push') {
+      const exported = await exportLocalPatch(session.cwd)
+      if (exported.error) {
+        await this.sendAgentText(sessionId, `Cannot push: ${exported.error}\n`)
+        return true
+      }
+      if (!exported.diff.trim()) {
+        await this.sendAgentText(sessionId, `No uncommitted tracked changes in \`${exported.ctx.repoName}\` to push.\n`)
+        return true
+      }
+      try {
+        session = await this.ensureSandboxRunning(sessionId, session, 'push')
+        const patchPath = '/tmp/boat-acp-push.patch'
+        await this.api.writeFile({
+          sandboxId: session.sandboxId,
+          fileWriteRequest: { path: patchPath, content: exported.diff, encoding: 'utf8' },
+        })
+        const remoteDir = `/home/user/${exported.ctx.repoName}`
+        const res = await execCommand(
+          this.api,
+          session.sandboxId,
+          `if [ -d ${shQuote(remoteDir)}/.git ]; then cd ${shQuote(remoteDir)} && git apply --3way ${patchPath} && rm -f ${patchPath}; else echo "MISSING_REPO:${remoteDir}" >&2; exit 2; fi`,
+          undefined,
+          60,
+        )
+        if (res.exitCode === 0) {
+          await this.sendAgentText(
+            sessionId,
+            `Pushed local diff into \`${session.sandboxId}:${remoteDir}\`:\n\`\`\`\n${exported.stat}\n\`\`\`\n`,
+          )
+        } else {
+          await this.sendAgentText(
+            sessionId,
+            `Failed to apply patch in \`${session.sandboxId}:${remoteDir}\` (exit ${res.exitCode}):\n\`\`\`\n${res.stderr || res.stdout}\n\`\`\`\n`,
+          )
+        }
+      } catch (err) {
+        await this.sendAgentText(sessionId, `Push failed: ${await formatBoatError(err)}\n`)
+      }
+      return true
+    }
+
+    if (cmd === '/pull') {
+      if (!session.sandboxId) {
+        await this.sendAgentText(sessionId, 'No sandbox is attached to this chat.\n')
+        return true
+      }
+      const apply = arg.toLowerCase() === 'apply'
+      const repoName = session.gitContext?.repoName || (session.cwd ? basename(session.cwd) : '')
+      if (!repoName) {
+        await this.sendAgentText(sessionId, 'Cannot determine repository folder name from session `cwd`.\n')
+        return true
+      }
+      try {
+        session = await this.ensureSandboxRunning(sessionId, session, 'pull')
+        const remoteDir = `/home/user/${repoName}`
+        const statRes = await execCommand(
+          this.api,
+          session.sandboxId,
+          `cd ${shQuote(remoteDir)} && (git diff HEAD --stat; echo "---AHEAD---"; git log --oneline @{u}..HEAD 2>/dev/null || true)`,
+          undefined,
+          60,
+        )
+        const patchRes = await execCommand(
+          this.api,
+          session.sandboxId,
+          `cd ${shQuote(remoteDir)} && if [ -n "$(git diff HEAD)" ]; then git diff HEAD --binary; else git diff @{u}..HEAD --binary 2>/dev/null || true; fi`,
+          undefined,
+          60,
+        )
+        const patchText = patchRes.stdout || ''
+        if (!patchText.trim()) {
+          await this.sendAgentText(sessionId, `No uncommitted or unpushed git changes found in \`${session.sandboxId}:${remoteDir}\`.\n`)
+          return true
+        }
+        const saved = await handlePulledPatch(session.cwd, session.sandboxId, patchText, { apply })
+        if (saved.error) {
+          await this.sendAgentText(sessionId, `${saved.error}\n`)
+        } else if (saved.applied) {
+          await this.sendAgentText(
+            sessionId,
+            `Applied patch from \`${session.sandboxId}:${remoteDir}\` to \`${saved.root}\` (backup: \`${saved.patchPath}\`):\n\`\`\`\n${statRes.stdout.trim()}\n\`\`\`\n`,
+          )
+        } else {
+          await this.sendAgentText(
+            sessionId,
+            `Saved patch from \`${session.sandboxId}:${remoteDir}\` to \`${saved.patchPath}\`.\nRun \`/pull apply\` or \`git apply ${saved.patchPath}\` to apply locally.\n\`\`\`\n${statRes.stdout.trim()}\n\`\`\`\n`,
+          )
+        }
+      } catch (err) {
+        await this.sendAgentText(sessionId, `Pull failed: ${await formatBoatError(err)}\n`)
       }
       return true
     }
@@ -930,11 +1206,13 @@ export class BoatAcpServer {
         const updated = this.store.update(sessionId, {
           sandboxId: arg,
           conversationId: null,
+          contextHintSent: true,
           title: `${sb?.name || arg} (${arg})`,
         })
         await this.notify(sessionId, { sessionUpdate: 'session_info_update', title: updated.title }).catch(() => {})
         await this.sendAgentText(sessionId, `Attached to Boat sandbox \`${arg}\` (\`${sb?.state}\`, \`${sb?.type}\`).\n\n`)
         await this.replayHistory(sessionId, updated)
+        await this.emitUsageUpdate(sessionId, arg)
         this.attachBackgroundIfRunning(sessionId, updated).catch(() => {})
       } catch (err) {
         await this.sendAgentText(sessionId, `Failed to attach to \`${arg}\`: ${await formatBoatError(err)}\n`)
@@ -1051,6 +1329,7 @@ export class BoatAcpServer {
           content: [{ type: 'content', content: { type: 'text', text: output.slice(-16000) || `(exit ${exitCode})` } }],
         })
         await this.sendAgentText(sessionId, `Command exited with code \`${exitCode}\` in \`${session.sandboxId}\`.\n`)
+        await this.emitUsageUpdate(sessionId, session.sandboxId)
       } catch (err) {
         await this.notify(sessionId, {
           sessionUpdate: 'tool_call_update',
