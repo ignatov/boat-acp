@@ -316,28 +316,49 @@ test('offline ACP protocol: capabilities, linked Agent/Model, session/list, synt
       value: 'mistral',
     })
     assert.equal(afterAgent.configOptions.find(o => o.id === 'agent').currentValue, 'mistral')
+    assert.equal(afterAgent.configOptions.find(o => o.id === 'model').currentValue, 'mistral/default')
 
-    await clientConn.agent.request(methods.agent.session.setConfigOption, {
+    // Model dropdown has grouped options across ALL agents (e.g. mistral/mistral-small-4, pi/mistral-small-4, claude/opus-5-5)
+    const modelOpt = afterAgent.configOptions.find(o => o.id === 'model')
+    const allModelValues = modelOpt.options.flatMap(g => g.options.map(o => o.value))
+    assert.ok(allModelValues.includes('mistral/mistral-small-4'))
+    assert.ok(allModelValues.includes('pi/mistral-small-4'))
+    assert.ok(allModelValues.includes('claude/opus-5-5'))
+
+    const pickedModel = await clientConn.agent.request(methods.agent.session.setConfigOption, {
       sessionId: created.sessionId,
       configId: 'model',
-      value: 'mistral-small-4',
+      value: 'mistral/mistral-small-4',
     })
+    assert.equal(pickedModel.configOptions.find(o => o.id === 'model').currentValue, 'mistral/mistral-small-4')
+    assert.equal(pickedModel.configOptions.find(o => o.id === 'agent').currentValue, 'mistral')
 
+    // Switch Agent mistral -> pi: keeps mistral-small-4 because pi supports it!
     const afterPi = await clientConn.agent.request(methods.agent.session.setConfigOption, {
       sessionId: created.sessionId,
       configId: 'agent',
       value: 'pi',
     })
     assert.equal(afterPi.configOptions.find(o => o.id === 'agent').currentValue, 'pi')
-    assert.equal(afterPi.configOptions.find(o => o.id === 'model').currentValue, 'mistral-small-4')
+    assert.equal(afterPi.configOptions.find(o => o.id === 'model').currentValue, 'pi/mistral-small-4')
 
+    // Switch Agent pi -> claude: resets model to claude/default
     const afterClaude = await clientConn.agent.request(methods.agent.session.setConfigOption, {
       sessionId: created.sessionId,
       configId: 'agent',
       value: 'claude',
     })
     assert.equal(afterClaude.configOptions.find(o => o.id === 'agent').currentValue, 'claude')
-    assert.equal(afterClaude.configOptions.find(o => o.id === 'model').currentValue, 'default')
+    assert.equal(afterClaude.configOptions.find(o => o.id === 'model').currentValue, 'claude/default')
+
+    // Picking a model from another agent directly in Model switches BOTH Agent and Model in one click!
+    const directSwitch = await clientConn.agent.request(methods.agent.session.setConfigOption, {
+      sessionId: created.sessionId,
+      configId: 'model',
+      value: 'pi/mistral-small-4',
+    })
+    assert.equal(directSwitch.configOptions.find(o => o.id === 'agent').currentValue, 'pi')
+    assert.equal(directSwitch.configOptions.find(o => o.id === 'model').currentValue, 'pi/mistral-small-4')
 
     await clientConn.agent.request(methods.agent.session.prompt, {
       sessionId: created.sessionId,
@@ -349,7 +370,7 @@ test('offline ACP protocol: capabilities, linked Agent/Model, session/list, synt
       mcpServers: [],
     })
     assert.equal(loaded.configOptions.find(o => o.id === 'agent').currentValue, 'pi')
-    assert.equal(loaded.configOptions.find(o => o.id === 'model').currentValue, 'mistral-small-4')
+    assert.equal(loaded.configOptions.find(o => o.id === 'model').currentValue, 'pi/mistral-small-4')
 
     // ACP TCK conformance checks:
     // 1. session/list with unmatched cwd returns []

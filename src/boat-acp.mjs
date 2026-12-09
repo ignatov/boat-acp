@@ -208,12 +208,13 @@ export class BoatAcpServer {
         const cwd = ctx.params?.cwd || process.cwd()
         const gitContext = await detectGitContext(cwd)
         const defaultSnap = this.resolveDefaultSnapshot()
+        const initialChoice = this.resolveDefaultAgentModel()
         const label = gitContext?.repoName || (cwd ? basename(cwd) : '')
         const session = this.store.set(sessionId, {
           sandboxId: null,
           conversationId: null,
-          provider: this.defaults.provider,
-          model: this.defaults.model,
+          provider: initialChoice.provider,
+          model: initialChoice.model,
           thinking: this.defaults.thinking,
           size: this.defaults.size,
           snapshot: defaultSnap,
@@ -355,13 +356,33 @@ export class BoatAcpServer {
     return this.catalog.agents.find(a => a.id === providerId) || this.catalog.agents[0]
   }
 
-  /** Applies a single config option change, cascading model & reasoning when agent changes. */
+  /** Picks initial (provider, model) for a new session: honors explicit env vars, else prefers a connected agent/model. */
+  resolveDefaultAgentModel() {
+    if (this.defaults.provider && this.defaults.provider !== 'default') {
+      return { provider: this.defaults.provider, model: this.defaults.model || 'default' }
+    }
+    const connectedAgent = this.catalog.agents.find(a => a.id !== 'default' && a.connected)
+    if (connectedAgent) {
+      const connectedModel = connectedAgent.models.find(m => m.id !== 'default' && m.connected)
+      return { provider: connectedAgent.id, model: connectedModel?.id || 'default' }
+    }
+    return { provider: 'default', model: 'default' }
+  }
+
+  /** Returns the combined `provider/model` value used in the grouped Model picker. */
+  combinedModelValue(provider, model) {
+    if (!provider || provider === 'default') return 'default'
+    return `${provider}/${model || 'default'}`
+  }
+
+  /** Applies a single config option change, keeping Agent, Model and Reasoning synchronized. */
   applyConfigChange(sessionId, session, configId, value, { strict = false } = {}) {
     if (strict) {
       const currentOptions = this.configOptionsFor(session)
       const opt = currentOptions.find(o => o.id === configId)
       if (!opt) throw RequestError.invalidParams(`Unknown config option: ${configId}`)
-      const allowed = new Set((opt.options || []).map(o => o.value))
+      const flat = (opt.options || []).flatMap(entry => (Array.isArray(entry.options) ? entry.options : [entry]))
+      const allowed = new Set(flat.map(o => o.value))
       if (!allowed.has(value)) {
         throw RequestError.invalidParams(`Unsupported value '${value}' for config option '${configId}'`)
       }
@@ -389,18 +410,24 @@ export class BoatAcpServer {
       })
     }
     if (configId === 'model') {
-      if (typeof value === 'string' && value.includes('/') && !value.includes(':')) {
+      let nextProvider = session.provider || 'default'
+      let nextModel = value
+      if (value === 'default') {
+        nextProvider = 'default'
+        nextModel = 'default'
+      } else if (typeof value === 'string' && value.includes('/') && !value.includes(':')) {
         const parsed = parseModelChoice(value)
-        return this.store.update(sessionId, { provider: parsed.provider, model: parsed.model })
+        nextProvider = parsed.provider
+        nextModel = parsed.model
       }
-      const curAgent = this.findAgent(session.provider)
-      const modelEntry = curAgent?.models?.find(m => m.id === value)
+      const curAgent = this.findAgent(nextProvider)
+      const modelEntry = curAgent?.models?.find(m => m.id === nextModel)
       const supportedThinking = modelEntry?.reasoning || null
       const nextThinking =
         session.thinking && session.thinking !== 'default' && supportedThinking && !supportedThinking.includes(session.thinking)
           ? 'default'
           : session.thinking
-      return this.store.update(sessionId, { model: value, thinking: nextThinking })
+      return this.store.update(sessionId, { provider: nextProvider, model: nextModel, thinking: nextThinking })
     }
     if (configId === 'thought_level') {
       return this.store.update(sessionId, { thinking: value })
@@ -439,6 +466,7 @@ export class BoatAcpServer {
     const session = normalizeSession(rawSession)
     const provider = session.provider || 'default'
     const model = session.model || 'default'
+    const currentModelVal = this.combinedModelValue(provider, model)
 
     const agentOpts = this.catalog.agents.map(a => ({
       value: a.id,
@@ -448,17 +476,42 @@ export class BoatAcpServer {
       agentOpts.push({ value: provider, name: provider })
     }
 
-    const activeAgent = this.findAgent(provider)
-    const rawModels = activeAgent?.models || [{ id: 'default', label: 'Default', reasoning: null, connected: false }]
-    const modelOpts = rawModels.map(m => ({
-      value: m.id,
-      name: m.id !== 'default' && m.connected ? `${m.label} ✓` : m.label,
-    }))
-    if (!modelOpts.some(o => o.value === model)) {
-      modelOpts.push({ value: model, name: model })
+    // Group ALL agents & models inside the Model picker so every agent+model is 1-click reachable from Air's Model menu
+    const modelGroups = []
+    let hasCurrentModel = false
+    for (const ag of this.catalog.agents) {
+      if (ag.id === 'default') {
+        modelGroups.push({
+          group: 'default',
+          name: 'Dashboard Default',
+          options: [{ value: 'default', name: 'Dashboard Default' }],
+        })
+        if (currentModelVal === 'default') hasCurrentModel = true
+        continue
+      }
+      const groupName = ag.connected ? `${ag.name} ✓` : ag.name
+      const opts = (ag.models || []).map(m => {
+        const val = `${ag.id}/${m.id}`
+        if (val === currentModelVal) hasCurrentModel = true
+        const label = m.id === 'default'
+          ? `${ag.name} · Default`
+          : `${ag.name} · ${m.label}${m.connected ? ' ✓' : ''}`
+        return { value: val, name: label }
+      })
+      if (opts.length > 0) {
+        modelGroups.push({ group: ag.id, name: groupName, options: opts })
+      }
+    }
+    if (!hasCurrentModel) {
+      modelGroups.push({
+        group: 'custom',
+        name: 'Current',
+        options: [{ value: currentModelVal, name: currentModelVal }],
+      })
     }
 
-    const activeModel = rawModels.find(m => m.id === model)
+    const activeAgent = this.findAgent(provider)
+    const activeModel = (activeAgent?.models || []).find(m => m.id === model)
     const thinkingIds = activeModel?.reasoning ? ['default', ...activeModel.reasoning] : DEFAULT_THINKING_LEVELS
     const thinkingOpts = thinkingIds.map(id => ({ value: id, name: THINKING_LABELS[id] || id }))
     const currentThinking = thinkingIds.includes(session.thinking) ? session.thinking : 'default'
@@ -469,22 +522,13 @@ export class BoatAcpServer {
 
     return [
       {
-        id: 'agent',
-        name: 'Agent',
-        description: 'Coding agent harness inside the Boat cloud VM (switching keeps conversation memory)',
-        category: 'mode',
-        type: 'select',
-        currentValue: provider,
-        options: agentOpts,
-      },
-      {
         id: 'model',
         name: 'Model',
-        description: 'Model for the selected Boat agent harness',
+        description: 'Coding agent harness and model inside the Boat cloud VM (grouped by agent)',
         category: 'model',
         type: 'select',
-        currentValue: model,
-        options: modelOpts,
+        currentValue: currentModelVal,
+        options: modelGroups,
       },
       {
         id: 'thought_level',
@@ -496,9 +540,19 @@ export class BoatAcpServer {
         options: thinkingOpts,
       },
       {
+        id: 'agent',
+        name: 'Agent',
+        description: 'Quickly switch coding agent harness while keeping the current model/thread',
+        category: 'mode',
+        type: 'select',
+        currentValue: provider,
+        options: agentOpts,
+      },
+      {
         id: 'sandbox_size',
         name: 'Machine Size',
         description: 'Boat cloud VM size (used when creating or resuming the sandbox)',
+        category: 'model_config',
         type: 'select',
         currentValue: session.size || 'large',
         options: SANDBOX_SIZES,
