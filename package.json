@@ -1,6 +1,6 @@
 {
   "name": "boat-acp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "ACP (Agent Client Protocol) bridge for Boat.dev cloud sandboxes — stream remote coding agents in JetBrains Air and other ACP clients",
   "license": "Apache-2.0",
   "type": "module",

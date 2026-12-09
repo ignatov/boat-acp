@@ -9,19 +9,21 @@ import {
   waitUntilReady,
 } from '@boatdev/sdk'
 import {
-  FALLBACK_MODELS,
+  DEFAULT_THINKING_LEVELS,
+  FALLBACK_CATALOG,
   SANDBOX_SIZES,
   SessionStore,
-  THINKING_LEVELS,
+  THINKING_LABELS,
   createBoatClient,
-  fetchModelOptions,
+  fetchAgentCatalog,
   fetchSnapshotOptions,
 } from './config.mjs'
 
-const VERSION = '0.1.0'
+const VERSION = '0.2.0'
 
 const AVAILABLE_COMMANDS = [
-  { name: 'status', description: 'Show Boat sandbox status, SSH command, and cost' },
+  { name: 'agent', description: 'Switch coding agent harness and optional model (keeps thread)', input: { hint: '<claude|codex|pi|opencode|prime|kimi|mistral|antigravity> [model]' } },
+  { name: 'status', description: 'Show Boat sandbox status, active agent, SSH command, and cost' },
   { name: 'exec', description: 'Run a shell command in the cloud sandbox', input: { hint: '<command>' } },
   { name: 'new', description: 'Start a fresh agent conversation in the same sandbox' },
   { name: 'attach', description: 'Attach this chat to an existing Boat sandbox ID', input: { hint: '<bx_xxxxxxxx>' } },
@@ -70,17 +72,35 @@ export function extractPromptText(prompt) {
     .trim()
 }
 
-/** Parses `provider/model` option value into `{ provider, model }`. */
+/** Parses legacy `provider/model` string into `{ provider, model }`. */
 export function parseModelChoice(value) {
-  if (!value || value === 'default') return { provider: undefined, model: undefined }
+  if (!value || value === 'default') return { provider: 'default', model: 'default' }
   const slash = value.indexOf('/')
-  if (slash <= 0) return { provider: value, model: undefined }
-  return { provider: value.slice(0, slash), model: value.slice(slash + 1) }
+  if (slash <= 0) return { provider: value, model: 'default' }
+  return { provider: value.slice(0, slash), model: value.slice(slash + 1) || 'default' }
+}
+
+/** Normalizes a stored session record (migrates legacy `modelChoice` -> `provider` + `model`). */
+export function normalizeSession(session) {
+  if (!session) return null
+  if (session.provider !== undefined) {
+    return {
+      ...session,
+      provider: session.provider || 'default',
+      model: session.model || 'default',
+    }
+  }
+  const parsed = parseModelChoice(session.modelChoice)
+  return {
+    ...session,
+    provider: parsed.provider,
+    model: parsed.model,
+  }
 }
 
 /** Returns true for auth/billing/rate-limit errors that retrying a conversation or recovering a VM will not fix. */
 export function isCredentialOrQuotaError(msg = '') {
-  return /provider_not_configured|locked until|unauthorized|forbidden|invalid_api_key|api[ _-]?key|authentication|rate[ _-]?limit|429|401|402|403|payment_required|billing|quota|insufficient|plan_required|fast_mode_not_supported|ultrafast_not_supported|invalid_model|model_not_found/i.test(
+  return /provider_not_configured|locked until|unauthorized|forbidden|invalid_api_key|api[ _-]?key|authentication|rate[ _-]?limit|tier_not_allowed|429|401|402|403|payment_required|billing|quota|insufficient|plan_required|fast_mode_not_supported|ultrafast_not_supported|invalid_model|model_not_found/i.test(
     String(msg),
   )
 }
@@ -135,19 +155,18 @@ export class BoatAcpServer {
       this.auth = client.auth
     }
     this.store = store || new SessionStore()
+    const legacy = defaults.modelChoice || process.env.BOAT_MODEL_CHOICE
+    const parsedLegacy = legacy ? parseModelChoice(legacy) : null
     this.defaults = {
-      model: defaults.model || process.env.BOAT_MODEL_CHOICE || (
-        process.env.BOAT_PROVIDER && process.env.BOAT_MODEL
-          ? `${process.env.BOAT_PROVIDER}/${process.env.BOAT_MODEL}`
-          : process.env.BOAT_PROVIDER || 'default'
-      ),
+      provider: defaults.provider || process.env.BOAT_PROVIDER || parsedLegacy?.provider || 'default',
+      model: defaults.model || process.env.BOAT_MODEL || parsedLegacy?.model || 'default',
       thinking: defaults.thinking || process.env.BOAT_REASONING_EFFORT || 'default',
       size: defaults.size || process.env.BOAT_TYPE || 'large',
       snapshot: defaults.snapshot || process.env.BOAT_SNAPSHOT || 'none',
       ttlSeconds: Number(defaults.ttlSeconds || process.env.BOAT_TTL || 3600),
       environment: defaults.environment || process.env.BOAT_ENVIRONMENT || undefined,
     }
-    this.modelOptions = FALLBACK_MODELS
+    this.catalog = FALLBACK_CATALOG
     this.snapshotOptions = [{ value: 'none', name: 'Fresh Ubuntu (no snapshot)' }]
     this.activeTurns = new Map() // sessionId -> { abort: AbortController, sandboxId, conversationId }
     this.backgroundStreams = new Map() // sessionId -> AbortController
@@ -174,14 +193,15 @@ export class BoatAcpServer {
         }
       })
       .onRequest(methods.agent.session.new, async ctx => {
-        await this.refreshSnapshots()
+        await this.refreshCatalog()
         const sessionId = `boat-${randomUUID()}`
         const cwd = ctx.params?.cwd || ''
         const defaultSnap = this.resolveDefaultSnapshot()
         const session = this.store.set(sessionId, {
           sandboxId: null,
           conversationId: null,
-          modelChoice: this.defaults.model,
+          provider: this.defaults.provider,
+          model: this.defaults.model,
           thinking: this.defaults.thinking,
           size: this.defaults.size,
           snapshot: defaultSnap,
@@ -196,12 +216,13 @@ export class BoatAcpServer {
         return { sessionId, configOptions: this.configOptionsFor(session) }
       })
       .onRequest(methods.agent.session.load, async ctx => {
-        await this.refreshSnapshots()
+        await this.refreshCatalog()
         const sessionId = ctx.params?.sessionId
-        let session = this.store.get(sessionId)
+        const session = normalizeSession(this.store.get(sessionId))
         if (!session) {
           throw RequestError.invalidParams(`Unknown Boat session: ${sessionId}`)
         }
+        this.store.set(sessionId, session)
         if (session.sandboxId) {
           await this.replayHistory(sessionId, session)
           this.attachBackgroundIfRunning(sessionId, session).catch(() => {})
@@ -213,24 +234,14 @@ export class BoatAcpServer {
       })
       .onRequest(methods.agent.session.setConfigOption, async ctx => {
         const { sessionId, configId, value } = ctx.params || {}
-        let session = this.store.get(sessionId)
+        let session = normalizeSession(this.store.get(sessionId))
         if (!session) throw RequestError.invalidParams(`Unknown Boat session: ${sessionId}`)
-        if (configId === 'model') {
-          session = this.store.update(sessionId, { modelChoice: value })
-        } else if (configId === 'thought_level') {
-          session = this.store.update(sessionId, { thinking: value })
-        } else if (configId === 'sandbox_size') {
-          session = this.store.update(sessionId, { size: value })
-        } else if (configId === 'snapshot') {
-          session = this.store.update(sessionId, { snapshot: value })
-        } else {
-          throw RequestError.invalidParams(`Unknown config option: ${configId}`)
-        }
+        session = this.applyConfigChange(sessionId, session, configId, value)
         return { configOptions: this.configOptionsFor(session) }
       })
       .onRequest(methods.agent.session.prompt, async ctx => {
         const sessionId = ctx.params?.sessionId
-        const session = this.store.get(sessionId)
+        const session = normalizeSession(this.store.get(sessionId))
         if (!session) throw RequestError.invalidParams(`Unknown Boat session: ${sessionId}`)
         const text = extractPromptText(ctx.params?.prompt)
         if (!text) return { stopReason: 'end_turn' }
@@ -243,7 +254,7 @@ export class BoatAcpServer {
       .onRequest(methods.agent.session.close, async ctx => {
         const sessionId = ctx.params?.sessionId
         this.stopBackgroundStream(sessionId)
-        // Note: closing the Air view intentionally leaves the cloud sandbox running!
+        // Closing the Air view intentionally leaves the cloud sandbox running!
         const active = this.activeTurns.get(sessionId)
         if (active) {
           active.abort.abort()
@@ -251,6 +262,61 @@ export class BoatAcpServer {
         }
         return {}
       })
+  }
+
+  findAgent(providerId) {
+    return this.catalog.agents.find(a => a.id === providerId) || this.catalog.agents[0]
+  }
+
+  /** Applies a single config option change, cascading model & reasoning when agent changes. */
+  applyConfigChange(sessionId, session, configId, value) {
+    if (configId === 'agent') {
+      const nextAgent = this.findAgent(value)
+      const nextProvider = nextAgent ? nextAgent.id : value
+      const models = nextAgent?.models || [{ id: 'default' }]
+      // Preserve current model ID if the new agent also supports it (e.g. mistral -> pi on mistral-small-4)
+      let nextModel = models.some(m => m.id === session.model) ? session.model : null
+      if (!nextModel) {
+        const firstConnected = models.find(m => m.id !== 'default' && m.connected)
+        nextModel = firstConnected?.id || 'default'
+      }
+      const modelEntry = models.find(m => m.id === nextModel)
+      const supportedThinking = modelEntry?.reasoning || null
+      const nextThinking =
+        session.thinking && session.thinking !== 'default' && supportedThinking && !supportedThinking.includes(session.thinking)
+          ? 'default'
+          : session.thinking
+      return this.store.update(sessionId, {
+        provider: nextProvider,
+        model: nextModel,
+        thinking: nextThinking,
+      })
+    }
+    if (configId === 'model') {
+      // Support both bare model id and legacy `provider/model` values
+      if (typeof value === 'string' && value.includes('/') && !value.includes(':')) {
+        const parsed = parseModelChoice(value)
+        return this.store.update(sessionId, { provider: parsed.provider, model: parsed.model })
+      }
+      const curAgent = this.findAgent(session.provider)
+      const modelEntry = curAgent?.models?.find(m => m.id === value)
+      const supportedThinking = modelEntry?.reasoning || null
+      const nextThinking =
+        session.thinking && session.thinking !== 'default' && supportedThinking && !supportedThinking.includes(session.thinking)
+          ? 'default'
+          : session.thinking
+      return this.store.update(sessionId, { model: value, thinking: nextThinking })
+    }
+    if (configId === 'thought_level') {
+      return this.store.update(sessionId, { thinking: value })
+    }
+    if (configId === 'sandbox_size') {
+      return this.store.update(sessionId, { size: value })
+    }
+    if (configId === 'snapshot') {
+      return this.store.update(sessionId, { snapshot: value })
+    }
+    throw RequestError.invalidParams(`Unknown config option: ${configId}`)
   }
 
   resolveDefaultSnapshot() {
@@ -262,11 +328,11 @@ export class BoatAcpServer {
   }
 
   async refreshCatalog() {
-    const [models, snaps] = await Promise.all([
-      fetchModelOptions(this.auth.apiUrl),
+    const [catalog, snaps] = await Promise.all([
+      fetchAgentCatalog(this.auth.apiUrl, this.api),
       fetchSnapshotOptions(this.api),
     ])
-    this.modelOptions = models
+    this.catalog = catalog
     this.snapshotOptions = snaps
   }
 
@@ -274,21 +340,55 @@ export class BoatAcpServer {
     this.snapshotOptions = await fetchSnapshotOptions(this.api)
   }
 
-  configOptionsFor(session) {
-    const modelOpts = this.modelOptions.some(o => o.value === session.modelChoice)
-      ? this.modelOptions
-      : [...this.modelOptions, { value: session.modelChoice, name: session.modelChoice }]
+  configOptionsFor(rawSession) {
+    const session = normalizeSession(rawSession)
+    const provider = session.provider || 'default'
+    const model = session.model || 'default'
+
+    const agentOpts = this.catalog.agents.map(a => ({
+      value: a.id,
+      name: a.id !== 'default' && a.connected ? `${a.name} ✓` : a.name,
+    }))
+    if (!agentOpts.some(o => o.value === provider)) {
+      agentOpts.push({ value: provider, name: provider })
+    }
+
+    const activeAgent = this.findAgent(provider)
+    const rawModels = activeAgent?.models || [{ id: 'default', label: 'Default', reasoning: null, connected: false }]
+    const modelOpts = rawModels.map(m => ({
+      value: m.id,
+      name: m.id !== 'default' && m.connected ? `${m.label} ✓` : m.label,
+    }))
+    if (!modelOpts.some(o => o.value === model)) {
+      modelOpts.push({ value: model, name: model })
+    }
+
+    const activeModel = rawModels.find(m => m.id === model)
+    const thinkingIds = activeModel?.reasoning ? ['default', ...activeModel.reasoning] : DEFAULT_THINKING_LEVELS
+    const thinkingOpts = thinkingIds.map(id => ({ value: id, name: THINKING_LABELS[id] || id }))
+    const currentThinking = thinkingIds.includes(session.thinking) ? session.thinking : 'default'
+
     const snapOpts = this.snapshotOptions.some(o => o.value === session.snapshot)
       ? this.snapshotOptions
       : [...this.snapshotOptions, { value: session.snapshot, name: `Snapshot: ${session.snapshot}` }]
+
     return [
       {
+        id: 'agent',
+        name: 'Agent',
+        description: 'Coding agent harness inside the Boat cloud VM (switching keeps conversation memory)',
+        category: 'mode',
+        type: 'select',
+        currentValue: provider,
+        options: agentOpts,
+      },
+      {
         id: 'model',
-        name: 'Harness / Model',
-        description: 'Coding agent harness and model running inside the Boat cloud VM',
+        name: 'Model',
+        description: 'Model for the selected Boat agent harness',
         category: 'model',
         type: 'select',
-        currentValue: session.modelChoice || 'default',
+        currentValue: model,
         options: modelOpts,
       },
       {
@@ -297,8 +397,8 @@ export class BoatAcpServer {
         description: 'Reasoning effort level passed to Boat prompt',
         category: 'thought_level',
         type: 'select',
-        currentValue: session.thinking || 'default',
-        options: THINKING_LEVELS,
+        currentValue: currentThinking,
+        options: thinkingOpts,
       },
       {
         id: 'sandbox_size',
@@ -459,7 +559,8 @@ export class BoatAcpServer {
       session = await this.ensureSandboxRunning(sessionId, session, text)
       this.activeTurns.set(sessionId, { abort, sandboxId: session.sandboxId, conversationId: session.conversationId })
 
-      const { provider, model } = parseModelChoice(session.modelChoice)
+      const provider = session.provider && session.provider !== 'default' ? session.provider : undefined
+      const model = session.model && session.model !== 'default' ? session.model : undefined
       const reasoningEffort = session.thinking && session.thinking !== 'default' ? session.thinking : undefined
       const runTurn = async useNewConversation => {
         const promptReq = {
@@ -590,7 +691,7 @@ export class BoatAcpServer {
         sessionId,
         `\n**Boat error:** ${msg}\n\n` +
         (msg.includes('provider_not_configured') || msg.includes('locked until')
-          ? `Configure an AI provider on [Boat Dashboard → Agents](${this.auth.apiUrl}/dashboard), or test the sandbox right away with \`/exec uname -a\`.\n`
+          ? `Configure an AI provider on [Boat Dashboard → Agents](${this.auth.apiUrl}/dashboard?tab=agents), switch agents with the **Agent** picker or \`/agent <name>\`, or test the sandbox with \`/exec uname -a\`.\n`
           : ''),
       )
       return { stopReason: 'end_turn' }
@@ -739,14 +840,41 @@ export class BoatAcpServer {
     const cmd = rawCmd.toLowerCase()
     const arg = rest.join(' ').trim()
 
+    if (cmd === '/agent') {
+      if (!arg) {
+        const list = this.catalog.agents
+          .map(a => `- \`${a.id}\` — ${a.name}${a.connected ? ' ✓' : ''}`)
+          .join('\n')
+        await this.sendAgentText(
+          sessionId,
+          `Current agent: \`${session.provider}\` · model: \`${session.model}\`\n\n**Available agents:**\n${list}\n\nUsage: \`/agent <id> [model]\` (e.g. \`/agent pi mistral-small-4\`).\n`,
+        )
+        return true
+      }
+      const [providerArg, modelArg] = rest
+      let updated = this.applyConfigChange(sessionId, session, 'agent', providerArg)
+      if (modelArg) {
+        updated = this.applyConfigChange(sessionId, updated, 'model', modelArg)
+      }
+      await this.notify(sessionId, {
+        sessionUpdate: 'config_option_update',
+        configOptions: this.configOptionsFor(updated),
+      }).catch(() => {})
+      await this.sendAgentText(
+        sessionId,
+        `Switched agent to \`${updated.provider}\` · model \`${updated.model}\` (conversation memory is preserved across harnesses).\n`,
+      )
+      return true
+    }
+
     if (cmd === '/status') {
       if (!session.sandboxId) {
         await this.sendAgentText(
           sessionId,
           `No sandbox started yet for this chat.\n` +
+          `- Agent: \`${session.provider}\` · Model: \`${session.model}\`\n` +
           `- Size: \`${session.size}\`\n` +
-          `- Snapshot: \`${session.snapshot}\`\n` +
-          `- Model: \`${session.modelChoice}\`\n\n` +
+          `- Snapshot: \`${session.snapshot}\`\n\n` +
           `Send any prompt or \`/exec <cmd>\` to start one, or \`/attach <bx_id>\` to connect to an existing sandbox.\n`,
         )
         return true
@@ -761,6 +889,7 @@ export class BoatAcpServer {
         await this.sendAgentText(
           sessionId,
           `**Boat sandbox \`${session.sandboxId}\`**\n` +
+          `- Agent: \`${session.provider}\` · Model: \`${session.model}\`\n` +
           `- State: \`${sb?.state}\`\n` +
           `- Machine: \`${sb?.type}\` (${sb?.vcpu ?? '?'} vCPU, ${sb?.memoryGB ?? '?'} GB RAM)\n` +
           `- Conversation: \`${session.conversationId || 'none yet'}\`\n` +

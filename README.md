@@ -8,7 +8,7 @@ Run coding agents (`Claude Code`, `Codex`, `pi`, `OpenCode`, `Prime Agent`, `Kim
 
 - **Fire-and-forget cloud execution:** the coding agent runs inside the Boat VM, not on your laptop. Closing Air or sleeping your machine leaves the sandbox working; reopening the session replays history via `session/load` and re-attaches live if a turn is still running.
 - **Live streaming:** streams model text deltas (`agent_message_chunk`) and tool calls/results (`tool_call` / `tool_call_update`) over ACP.
-- **Native config pickers in Air:** choose harness & model (loaded live from Boat), reasoning effort, machine size (`small` / `default` / `large` / `xlarge`), and saved snapshot right from the session bar.
+- **Native linked pickers in Air:** switch **Agent** (`Claude Code`, `Codex`, `pi`, `OpenCode`, `Prime Agent`, `Kimi Code`, `Mistral Vibe`, `Antigravity`), **Model** (dynamically filtered for the selected agent, with `✓` on connected credentials), **Reasoning** effort, **Machine Size** (`small` / `default` / `large` / `xlarge`), and **Snapshot** mid-session while keeping conversation memory.
 - **Lazy provisioning & auto-resume:** opening a session costs nothing; the VM boots on the first prompt and resumes automatically if it was stopped/archived.
 - **Steering & cancellation:** sending a message while a turn is running steers the active turn (`boat steer`); clicking Stop cancels only that conversation (`boat interrupt`).
 - **Automatic recovery across all harnesses:**
@@ -58,7 +58,8 @@ Available directly inside the chat:
 
 | Command | Description |
 | --- | --- |
-| `/status` | Show attached sandbox ID, state, size, conversation ID, SSH command, and cost |
+| `/agent <id> [model]` | Switch coding agent harness (and optional model) mid-conversation while preserving thread memory |
+| `/status` | Show attached sandbox ID, active agent, state, size, conversation ID, SSH command, and cost |
 | `/exec <cmd>` | Run a shell command in the cloud sandbox with live-streamed output |
 | `/new` | Start a fresh agent conversation in the same sandbox (keeps files on disk) |
 | `/attach <bx_id>` | Attach the current chat to an existing Boat sandbox (replays history & streams live) |

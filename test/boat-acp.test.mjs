@@ -19,7 +19,7 @@ import {
 import { SessionStore } from '../src/config.mjs'
 
 test('helper functions parse models, prompt blocks, tool metadata and error classes', () => {
-  assert.deepEqual(parseModelChoice('default'), { provider: undefined, model: undefined })
+  assert.deepEqual(parseModelChoice('default'), { provider: 'default', model: 'default' })
   assert.deepEqual(parseModelChoice('claude/opus-5-5'), { provider: 'claude', model: 'opus-5-5' })
   assert.deepEqual(parseModelChoice('pi/openrouter:anthropic/claude-sonnet-5.5'), {
     provider: 'pi',
@@ -145,12 +145,46 @@ test('offline ACP protocol handshake, configOptions, slash commands and session/
     assert.equal(snapOpt.currentValue, 'dev-warm')
     assert.ok(snapOpt.options.some(o => o.value === 'dev-warm'))
 
-    const updatedCfg = await clientConn.agent.request(methods.agent.session.setConfigOption, {
+    // Switch Agent -> mistral, then pick mistral-small-4
+    const afterAgent = await clientConn.agent.request(methods.agent.session.setConfigOption, {
+      sessionId: created.sessionId,
+      configId: 'agent',
+      value: 'mistral',
+    })
+    assert.equal(afterAgent.configOptions.find(o => o.id === 'agent').currentValue, 'mistral')
+    assert.ok(afterAgent.configOptions.find(o => o.id === 'model').options.some(o => o.value === 'mistral-small-4'))
+
+    const afterModel = await clientConn.agent.request(methods.agent.session.setConfigOption, {
       sessionId: created.sessionId,
       configId: 'model',
-      value: 'claude/opus-5-5',
+      value: 'mistral-small-4',
     })
-    assert.equal(updatedCfg.configOptions.find(o => o.id === 'model').currentValue, 'claude/opus-5-5')
+    assert.equal(afterModel.configOptions.find(o => o.id === 'model').currentValue, 'mistral-small-4')
+
+    // Switch Agent mistral -> pi: keeps mistral-small-4 because pi supports it!
+    const afterPi = await clientConn.agent.request(methods.agent.session.setConfigOption, {
+      sessionId: created.sessionId,
+      configId: 'agent',
+      value: 'pi',
+    })
+    assert.equal(afterPi.configOptions.find(o => o.id === 'agent').currentValue, 'pi')
+    assert.equal(afterPi.configOptions.find(o => o.id === 'model').currentValue, 'mistral-small-4')
+
+    // Switch Agent pi -> claude: resets model to default because claude does not have mistral-small-4
+    const afterClaude = await clientConn.agent.request(methods.agent.session.setConfigOption, {
+      sessionId: created.sessionId,
+      configId: 'agent',
+      value: 'claude',
+    })
+    assert.equal(afterClaude.configOptions.find(o => o.id === 'agent').currentValue, 'claude')
+    assert.equal(afterClaude.configOptions.find(o => o.id === 'model').currentValue, 'default')
+
+    // Switch via /agent slash command
+    const agentCmd = await clientConn.agent.request(methods.agent.session.prompt, {
+      sessionId: created.sessionId,
+      prompt: [{ type: 'text', text: '/agent pi mistral-small-4' }],
+    })
+    assert.equal(agentCmd.stopReason, 'end_turn')
 
     const statusRes = await clientConn.agent.request(methods.agent.session.prompt, {
       sessionId: created.sessionId,
@@ -169,7 +203,7 @@ test('offline ACP protocol handshake, configOptions, slash commands and session/
       .map(u => u.update.content.text)
       .join('')
     assert.match(textOut, /dev-warm/)
-    assert.match(textOut, /claude\/opus-5-5/)
+    assert.match(textOut, /Agent: `pi` · Model: `mistral-small-4`/)
     assert.match(textOut, /bx_abcd1234/)
 
     const loaded = await clientConn.agent.request(methods.agent.session.load, {
@@ -177,7 +211,8 @@ test('offline ACP protocol handshake, configOptions, slash commands and session/
       cwd: '/tmp/my-project',
       mcpServers: [],
     })
-    assert.equal(loaded.configOptions.find(o => o.id === 'model').currentValue, 'claude/opus-5-5')
+    assert.equal(loaded.configOptions.find(o => o.id === 'agent').currentValue, 'pi')
+    assert.equal(loaded.configOptions.find(o => o.id === 'model').currentValue, 'mistral-small-4')
   } finally {
     try { clientConn.close() } catch {}
     try { serverConn.close() } catch {}

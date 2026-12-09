@@ -93,19 +93,6 @@ export class SessionStore {
   }
 }
 
-/** Curated default model options if live fetch fails; augmented with live /api/provider-models. */
-export const FALLBACK_MODELS = [
-  { value: 'default', name: 'Dashboard Default' },
-  { value: 'claude/opus-5-5', name: 'Claude Code · Opus 5.5' },
-  { value: 'claude/sonnet', name: 'Claude Code · Sonnet' },
-  { value: 'claude/claude-fable-5-2', name: 'Claude Code · Fable 5.2' },
-  { value: 'codex/gpt-5.6-terra', name: 'Codex · GPT-5.6 Terra' },
-  { value: 'codex/gpt-6.1-sol', name: 'Codex · GPT-6.1 Sol' },
-  { value: 'pi/claude-sonnet-5', name: 'pi · Claude Sonnet 5' },
-  { value: 'pi/claude-opus-5-5', name: 'pi · Claude Opus 5.5' },
-  { value: 'opencode/claude-sonnet-5', name: 'OpenCode · Claude Sonnet 5' },
-]
-
 export const SANDBOX_SIZES = [
   { value: 'small', name: 'small (2 vCPU · 4 GB · $0.018/h)' },
   { value: 'default', name: 'default (4 vCPU · 8 GB · $0.036/h)' },
@@ -113,48 +100,163 @@ export const SANDBOX_SIZES = [
   { value: 'xlarge', name: 'xlarge (16 vCPU · 32 GB · $0.20/h)' },
 ]
 
-export const THINKING_LEVELS = [
-  { value: 'default', name: 'Default' },
-  { value: 'low', name: 'Low' },
-  { value: 'medium', name: 'Medium' },
-  { value: 'high', name: 'High' },
-  { value: 'xhigh', name: 'Extra High' },
-  { value: 'max', name: 'Max' },
-]
+export const THINKING_LABELS = {
+  default: 'Default',
+  none: 'None',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'Extra High',
+  max: 'Max',
+}
 
-/** Fetches live provider/model list from Boat (cached for 10 min). */
-export async function fetchModelOptions(apiUrl = DEFAULT_API_URL) {
+export const DEFAULT_THINKING_LEVELS = ['default', 'low', 'medium', 'high', 'xhigh', 'max']
+
+/** Fallback structured agent/model catalog used when offline. */
+export const FALLBACK_CATALOG = {
+  connectedCreds: new Set(),
+  agents: [
+    {
+      id: 'default',
+      name: 'Dashboard Default',
+      connected: false,
+      models: [{ id: 'default', label: 'Default', reasoning: null, connected: false }],
+    },
+    {
+      id: 'claude',
+      name: 'Claude Code',
+      connected: false,
+      models: [
+        { id: 'default', label: 'Default', reasoning: null, connected: false },
+        { id: 'opus-5-5', label: 'Opus 5.5', reasoning: ['low', 'medium', 'high', 'xhigh', 'max'], connected: false },
+        { id: 'sonnet', label: 'Sonnet', reasoning: ['low', 'medium', 'high', 'xhigh'], connected: false },
+        { id: 'claude-fable-5-2', label: 'Claude Fable 5.2', reasoning: ['low', 'medium', 'high', 'xhigh', 'max'], connected: false },
+      ],
+    },
+    {
+      id: 'codex',
+      name: 'Codex',
+      connected: false,
+      models: [
+        { id: 'default', label: 'Default', reasoning: null, connected: false },
+        { id: 'gpt-5.6-terra', label: 'GPT-5.6 Terra', reasoning: ['none', 'low', 'medium', 'high', 'xhigh', 'max'], connected: false },
+        { id: 'gpt-6.1-sol', label: 'GPT-6.1 Sol', reasoning: ['low', 'medium', 'high', 'xhigh', 'max'], connected: false },
+      ],
+    },
+    {
+      id: 'pi',
+      name: 'pi',
+      connected: false,
+      models: [
+        { id: 'default', label: 'Default', reasoning: null, connected: false },
+        { id: 'claude-sonnet-5', label: 'Claude Sonnet 5', reasoning: ['low', 'medium', 'high', 'xhigh', 'max'], connected: false },
+        { id: 'claude-opus-5-5', label: 'Claude Opus 5.5', reasoning: ['low', 'medium', 'high', 'xhigh', 'max'], connected: false },
+        { id: 'mistral-small-4', label: 'Mistral Small 4', reasoning: ['high'], connected: false },
+        { id: 'mistral-large-4', label: 'Mistral Large 4', reasoning: ['high'], connected: false },
+      ],
+    },
+    {
+      id: 'opencode',
+      name: 'OpenCode',
+      connected: false,
+      models: [
+        { id: 'default', label: 'Default', reasoning: null, connected: false },
+        { id: 'claude-sonnet-5', label: 'Claude Sonnet 5', reasoning: null, connected: false },
+        { id: 'mistral-small-4', label: 'Mistral Small 4', reasoning: null, connected: false },
+      ],
+    },
+    {
+      id: 'mistral',
+      name: 'Mistral Vibe',
+      connected: false,
+      models: [
+        { id: 'default', label: 'Default', reasoning: null, connected: false },
+        { id: 'mistral-large-4', label: 'Mistral Large 4', reasoning: ['none', 'high'], connected: false },
+        { id: 'mistral-medium-3.5', label: 'Mistral Medium 3.5', reasoning: ['none', 'high'], connected: false },
+        { id: 'mistral-small-4', label: 'Mistral Small 4', reasoning: ['none', 'high'], connected: false },
+      ],
+    },
+  ],
+}
+
+/** Fetches the user's connected AI credential IDs from Boat (best-effort). */
+export async function fetchConnectedCredentials(api) {
+  const connected = new Set()
+  if (!api?.listCredentialProfiles) return connected
+  try {
+    const res = await api.listCredentialProfiles()
+    const profiles = res?.profiles || []
+    const active = profiles.find(p => p.isDefault) || profiles[0]
+    for (const id of active?.connected || []) {
+      if (typeof id === 'string') connected.add(id)
+    }
+  } catch {
+    // ignore if unavailable or scoped key lacks account.read
+  }
+  return connected
+}
+
+/** Fetches live agent/model catalog from Boat and marks connected providers/models. */
+export async function fetchAgentCatalog(apiUrl = DEFAULT_API_URL, api = null) {
+  const connectedCreds = await fetchConnectedCredentials(api)
   try {
     const res = await fetch(`${apiUrl}/api/provider-models`, { signal: AbortSignal.timeout(4000) })
-    if (!res.ok) return FALLBACK_MODELS
+    if (!res.ok) return { ...FALLBACK_CATALOG, connectedCreds }
     const data = await res.json()
-    const options = [{ value: 'default', name: 'Dashboard Default' }]
+    const agents = []
     const entries = Object.entries(data).sort((a, b) => (a[1]?.cli?.order ?? 99) - (b[1]?.cli?.order ?? 99))
+
     for (const [providerKey, info] of entries) {
       const cliName = info?.cli?.name || providerKey
       const rawDesc = info?.cli?.description || cliName
-      const desc = rawDesc.split('—')[0].trim() || cliName
-      const models = Array.isArray(info?.models) ? info.models : []
-      // Keep native (non-proxied) models so pi/opencode Mistral, Claude, GPT, Grok models all show up cleanly
-      const native = models.filter(
+      const name = rawDesc.split('—')[0].trim() || cliName
+      const rawModels = Array.isArray(info?.models) ? info.models : []
+      const native = rawModels.filter(
         m => m?.id && !m.id.includes(':') && !m.id.startsWith('us.anthropic.') && !m.id.startsWith('openai.'),
       )
-      for (const m of native) {
-        options.push({
-          value: `${cliName}/${m.id}`,
-          name: `${desc} · ${m.label || m.id}`,
-        })
-      }
+      const models = native.map(m => {
+        const creds = Array.isArray(m.credentialIds) ? m.credentialIds : []
+        const isConnected = creds.some(c => connectedCreds.has(c))
+        const supported = Array.isArray(m.reasoningEffort?.supported) && m.reasoningEffort.supported.length > 0
+          ? m.reasoningEffort.supported
+          : null
+        return {
+          id: m.id,
+          label: m.label || m.id,
+          reasoning: supported,
+          connected: isConnected,
+        }
+      })
+      // Sort connected models to the top within each agent while preserving Boat order
+      models.sort((a, b) => Number(b.connected) - Number(a.connected))
+      const agentConnected = models.some(m => m.connected)
+      agents.push({
+        id: cliName,
+        name,
+        connected: agentConnected,
+        models: [{ id: 'default', label: 'Default', reasoning: null, connected: agentConnected }, ...models],
+      })
     }
-    return options.length > 1 ? options : FALLBACK_MODELS
+
+    // Put connected agents first, keeping Dashboard Default at the very top
+    agents.sort((a, b) => Number(b.connected) - Number(a.connected))
+    agents.unshift({
+      id: 'default',
+      name: 'Dashboard Default',
+      connected: connectedCreds.size > 0,
+      models: [{ id: 'default', label: 'Default', reasoning: null, connected: connectedCreds.size > 0 }],
+    })
+
+    return agents.length > 1 ? { connectedCreds, agents } : { ...FALLBACK_CATALOG, connectedCreds }
   } catch {
-    return FALLBACK_MODELS
+    return { ...FALLBACK_CATALOG, connectedCreds }
   }
 }
 
 /** Fetches saved snapshots from Boat for the snapshot dropdown. */
 export async function fetchSnapshotOptions(api) {
   const base = [{ value: 'none', name: 'Fresh Ubuntu (no snapshot)' }]
+  if (!api?.listSavedSnapshots) return base
   try {
     const res = await api.listSavedSnapshots()
     const list = res?.snapshots || res?.named || res?.saved || []
