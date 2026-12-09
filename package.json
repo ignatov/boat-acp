@@ -1,0 +1,38 @@
+{
+  "name": "boat-acp",
+  "version": "0.1.0",
+  "description": "ACP (Agent Client Protocol) bridge for Boat.dev cloud sandboxes — stream remote coding agents in JetBrains Air and other ACP clients",
+  "license": "Apache-2.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ignatov/boat-acp.git"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "boat-acp": "./src/index.mjs"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "acp",
+    "agent-client-protocol",
+    "boat",
+    "jetbrains-air",
+    "cloud-sandbox",
+    "coding-agent"
+  ],
+  "scripts": {
+    "start": "node src/index.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "2.5.0",
+    "@boatdev/sdk": "^1.16.1"
+  }
+}
