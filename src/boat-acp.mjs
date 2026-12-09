@@ -170,6 +170,7 @@ export class BoatAcpServer {
     }
     this.catalog = FALLBACK_CATALOG
     this.snapshotOptions = [{ value: 'none', name: 'Fresh Ubuntu (no snapshot)' }]
+    this.openSessions = new Set() // sessionIds currently active on this ACP connection
     this.activeTurns = new Map() // sessionId -> { abort: AbortController, sandboxId, conversationId }
     this.backgroundStreams = new Map() // sessionId -> AbortController
     this.connection = null
@@ -195,6 +196,9 @@ export class BoatAcpServer {
         }
       })
       .onRequest(methods.agent.session.list, async ctx => {
+        if (ctx.params?.cursor != null && ctx.params.cursor !== '') {
+          throw RequestError.invalidParams(`Unknown cursor: ${ctx.params.cursor}`)
+        }
         const filterCwd = ctx.params?.cwd || null
         return { sessions: await this.listSessions(filterCwd) }
       })
@@ -219,6 +223,7 @@ export class BoatAcpServer {
           title: label ? `Boat · ${label}` : 'Boat Cloud',
           createdAt: new Date().toISOString(),
         })
+        this.openSessions.add(sessionId)
         queueMicrotask(() => {
           this.sendAvailableCommands(sessionId).catch(() => {})
           this.notify(sessionId, { sessionUpdate: 'session_info_update', title: session.title }).catch(() => {})
@@ -233,7 +238,7 @@ export class BoatAcpServer {
           // Allow loading any cloud Boat sandbox exposed via session/list (`boat-sandbox-bx_xxxxxxxx`)
           const syntheticSandboxId = sandboxIdFromSessionId(sessionId)
           if (!syntheticSandboxId) {
-            throw RequestError.invalidParams(`Unknown Boat session: ${sessionId}`)
+            throw RequestError.sessionNotFound(sessionId)
           }
           const cwd = ctx.params?.cwd || process.cwd()
           const gitContext = await detectGitContext(cwd)
@@ -245,7 +250,7 @@ export class BoatAcpServer {
             if (sb?.name) title = `${sb.name} (${syntheticSandboxId})`
             if (sb?.type) size = sb.type
           } catch {
-            // keep defaults
+            throw RequestError.sessionNotFound(sessionId)
           }
           session = this.store.set(sessionId, {
             sandboxId: syntheticSandboxId,
@@ -264,6 +269,7 @@ export class BoatAcpServer {
         } else {
           this.store.set(sessionId, session)
         }
+        this.openSessions.add(sessionId)
         if (session.sandboxId) {
           await this.replayHistory(sessionId, session)
           this.emitUsageUpdate(sessionId, session.sandboxId).catch(() => {})
@@ -276,15 +282,15 @@ export class BoatAcpServer {
       })
       .onRequest(methods.agent.session.setConfigOption, async ctx => {
         const { sessionId, configId, value } = ctx.params || {}
-        let session = normalizeSession(this.store.get(sessionId))
-        if (!session) throw RequestError.invalidParams(`Unknown Boat session: ${sessionId}`)
-        session = this.applyConfigChange(sessionId, session, configId, value)
+        let session = this.openSessions.has(sessionId) ? normalizeSession(this.store.get(sessionId)) : null
+        if (!session) throw RequestError.sessionNotFound(sessionId)
+        session = this.applyConfigChange(sessionId, session, configId, value, { strict: true })
         return { configOptions: this.configOptionsFor(session) }
       })
       .onRequest(methods.agent.session.prompt, async ctx => {
         const sessionId = ctx.params?.sessionId
-        const session = normalizeSession(this.store.get(sessionId))
-        if (!session) throw RequestError.invalidParams(`Unknown Boat session: ${sessionId}`)
+        const session = this.openSessions.has(sessionId) ? normalizeSession(this.store.get(sessionId)) : null
+        if (!session) throw RequestError.sessionNotFound(sessionId)
         const parts = extractPromptParts(ctx.params?.prompt)
         if (!parts.text && parts.images.length === 0) return { stopReason: 'end_turn' }
         return await this.handlePrompt(sessionId, session, parts)
@@ -295,6 +301,7 @@ export class BoatAcpServer {
       })
       .onRequest(methods.agent.session.close, async ctx => {
         const sessionId = ctx.params?.sessionId
+        this.openSessions.delete(sessionId)
         this.stopBackgroundStream(sessionId)
         // Closing the Air view intentionally leaves the cloud sandbox running!
         const active = this.activeTurns.get(sessionId)
@@ -323,14 +330,14 @@ export class BoatAcpServer {
       })
     }
 
-    if (this.api?.sandboxes) {
+    if (!filterCwd && this.api?.sandboxes) {
       try {
         const res = await this.api.sandboxes({ limit: 50 })
         for (const sb of res?.sandboxes || []) {
           if (!sb?.id || knownSandboxIds.has(sb.id)) continue
           result.push({
             sessionId: `boat-sandbox-${sb.id}`,
-            cwd: filterCwd || process.cwd(),
+            cwd: process.cwd(),
             title: `${sb.name || sb.id} (${sb.id} · ${sb.state || 'cloud'})`,
             updatedAt: sb.updatedAt || sb.createdAt || new Date().toISOString(),
           })
@@ -349,7 +356,16 @@ export class BoatAcpServer {
   }
 
   /** Applies a single config option change, cascading model & reasoning when agent changes. */
-  applyConfigChange(sessionId, session, configId, value) {
+  applyConfigChange(sessionId, session, configId, value, { strict = false } = {}) {
+    if (strict) {
+      const currentOptions = this.configOptionsFor(session)
+      const opt = currentOptions.find(o => o.id === configId)
+      if (!opt) throw RequestError.invalidParams(`Unknown config option: ${configId}`)
+      const allowed = new Set((opt.options || []).map(o => o.value))
+      if (!allowed.has(value)) {
+        throw RequestError.invalidParams(`Unsupported value '${value}' for config option '${configId}'`)
+      }
+    }
     if (configId === 'agent') {
       const nextAgent = this.findAgent(value)
       const nextProvider = nextAgent ? nextAgent.id : value

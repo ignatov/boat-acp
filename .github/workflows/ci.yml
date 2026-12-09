@@ -19,3 +19,34 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
+
+  acp-tck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: astral-sh/setup-uv@v5
+      - run: npm ci
+      - name: Run official ACP TCK v1 conformance suite
+        run: |
+          MOCK_BOAT_PORT=19878 node test/mock-boat-server.mjs &
+          MOCK_PID=$!
+          trap "kill $MOCK_PID 2>/dev/null || true" EXIT
+          sleep 1
+          uvx --from git+https://github.com/agentclientprotocol/acp-tck acp-tck \
+            --agent-cwd "$PWD" \
+            --agent-env "BOAT_API_URL=http://127.0.0.1:19878" \
+            --agent-env "BOAT_API_KEY=boat_mock_tck_key" \
+            --agent-env "BOAT_ACP_STATE_FILE=/tmp/boat-acp-tck-sessions.json" \
+            --timeout 10 --test-timeout 25 --close-grace 0.5 \
+            --report-json /tmp/acp-tck-report.json \
+            -- "$(command -v node)" "$PWD/src/index.mjs" || true
+          node -e '
+            const fs = require("fs");
+            const r = JSON.parse(fs.readFileSync("/tmp/acp-tck-report.json", "utf8"));
+            console.log("ACP TCK Verdict:", JSON.stringify(r.verdict, null, 2));
+            if (!r.verdict?.conformant) process.exit(1);
+          '

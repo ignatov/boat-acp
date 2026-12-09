@@ -115,6 +115,18 @@ To also run the live smoke test against your Boat account:
 BOAT_LIVE_TEST=1 npm test
 ```
 
+### ACP TCK Conformance
+
+`boat-acp` is tested in CI against the official [ACP Test Compatibility Kit (`agentclientprotocol/acp-tck`)](https://github.com/agentclientprotocol/acp-tck) using `test/mock-boat-server.mjs` and achieves `VERDICT: CONFORMANT` (**39/39 MANDATORY**, **9/9 advertised CAPABILITY**, **21/22 ADVISORY**; the sole advisory miss is `ACP-SESSION-004` because local client stdio MCP servers cannot run inside a remote cloud VM).
+
+```bash
+MOCK_BOAT_PORT=19878 node test/mock-boat-server.mjs &
+uvx --from git+https://github.com/agentclientprotocol/acp-tck acp-tck \
+  --agent-env BOAT_API_URL=http://127.0.0.1:19878 \
+  --agent-env BOAT_API_KEY=boat_mock \
+  -- node src/index.mjs
+```
+
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).

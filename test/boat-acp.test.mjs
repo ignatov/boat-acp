@@ -350,6 +350,44 @@ test('offline ACP protocol: capabilities, linked Agent/Model, session/list, synt
     })
     assert.equal(loaded.configOptions.find(o => o.id === 'agent').currentValue, 'pi')
     assert.equal(loaded.configOptions.find(o => o.id === 'model').currentValue, 'mistral-small-4')
+
+    // ACP TCK conformance checks:
+    // 1. session/list with unmatched cwd returns []
+    const unmatched = await clientConn.agent.request(methods.agent.session.list, { cwd: '/no/such/dir' })
+    assert.deepEqual(unmatched.sessions, [])
+
+    // 2. session/list with unknown cursor fails with -32602
+    await assert.rejects(
+      clientConn.agent.request(methods.agent.session.list, { cursor: 'never-issued' }),
+      err => err?.code === -32602,
+    )
+
+    // 3. setConfigOption with unsupported value fails with -32602
+    await assert.rejects(
+      clientConn.agent.request(methods.agent.session.setConfigOption, {
+        sessionId: created.sessionId,
+        configId: 'agent',
+        value: '_unknown_agent',
+      }),
+      err => err?.code === -32602,
+    )
+
+    // 4. Unknown session and closed session fail with -32002 and data.sessionId
+    await assert.rejects(
+      clientConn.agent.request(methods.agent.session.prompt, {
+        sessionId: 'never-created-session',
+        prompt: [{ type: 'text', text: 'hi' }],
+      }),
+      err => err?.code === -32002 && err?.data?.sessionId === 'never-created-session',
+    )
+    await clientConn.agent.request(methods.agent.session.close, { sessionId: created.sessionId })
+    await assert.rejects(
+      clientConn.agent.request(methods.agent.session.prompt, {
+        sessionId: created.sessionId,
+        prompt: [{ type: 'text', text: 'hi' }],
+      }),
+      err => err?.code === -32002 && err?.data?.sessionId === created.sessionId,
+    )
   } finally {
     try { clientConn.close() } catch {}
     try { serverConn.close() } catch {}
