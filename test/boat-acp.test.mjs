@@ -20,7 +20,8 @@ import {
   parseModelChoice,
   sandboxIdFromSessionId,
 } from '../src/boat-acp.mjs'
-import { SessionStore } from '../src/config.mjs'
+import { SessionStore, fetchAgentCatalog } from '../src/config.mjs'
+import { startMockBoatServer } from './mock-boat-server.mjs'
 import { detectGitContext, exportLocalPatch } from '../src/git.mjs'
 
 test('helper functions parse models, prompt blocks, tool envelopes, locations and error classes', () => {
@@ -94,6 +95,35 @@ test('helper functions parse models, prompt blocks, tool envelopes, locations an
   assert.equal(isRecoverableSandboxError('sandbox_direct_failed'), true)
   assert.equal(isGoneSandboxError('404 sandbox_not_found'), true)
   assert.equal(isGoneSandboxError('409 snapshot_data_expired'), true)
+})
+
+test('fetchAgentCatalog filters agents and models to only connected Boat credentials', async () => {
+  const srv = await startMockBoatServer()
+  try {
+    const onlyAnthropicApi = {
+      async listCredentialProfiles() {
+        return { profiles: [{ isDefault: true, connected: ['anthropic-api-key'] }] }
+      },
+    }
+    const cat = await fetchAgentCatalog(srv.url, onlyAnthropicApi)
+    assert.equal(cat.filtered, true)
+    assert.deepEqual(cat.agents.map(a => a.id), ['claude', 'pi'])
+    assert.ok(cat.agents.every(a => a.models.every(m => m.connected)))
+
+    const noMatchingCredApi = {
+      async listCredentialProfiles() {
+        return { profiles: [{ isDefault: true, connected: ['mistral-api-key'] }] }
+      },
+    }
+    const emptyFallback = await fetchAgentCatalog(srv.url, noMatchingCredApi)
+    assert.ok(emptyFallback.agents.length > 0)
+
+    const showAllCat = await fetchAgentCatalog(srv.url, onlyAnthropicApi, { showAll: true })
+    assert.equal(showAllCat.filtered, false)
+    assert.equal(showAllCat.agents[0].id, 'default')
+  } finally {
+    await srv.close()
+  }
 })
 
 test('git context detection and local patch export', async () => {

@@ -395,7 +395,7 @@ export class BoatAcpServer {
       let nextModel = models.some(m => m.id === session.model) ? session.model : null
       if (!nextModel) {
         const firstConnected = models.find(m => m.id !== 'default' && m.connected)
-        nextModel = firstConnected?.id || 'default'
+        nextModel = firstConnected?.id || models[0]?.id || 'default'
       }
       const modelEntry = models.find(m => m.id === nextModel)
       const supportedThinking = modelEntry?.reasoning || null
@@ -468,15 +468,16 @@ export class BoatAcpServer {
     const model = session.model || 'default'
     const currentModelVal = this.combinedModelValue(provider, model)
 
+    const showChecks = !this.catalog.filtered
     const agentOpts = this.catalog.agents.map(a => ({
       value: a.id,
-      name: a.id !== 'default' && a.connected ? `${a.name} ✓` : a.name,
+      name: showChecks && a.id !== 'default' && a.connected ? `${a.name} ✓` : a.name,
     }))
     if (!agentOpts.some(o => o.value === provider)) {
       agentOpts.push({ value: provider, name: provider })
     }
 
-    // Group ALL agents & models inside the Model picker so every agent+model is 1-click reachable from Air's Model menu
+    // Group ALL available agents & models inside the Model picker so every agent+model is 1-click reachable from Air's Model menu
     const modelGroups = []
     let hasCurrentModel = false
     for (const ag of this.catalog.agents) {
@@ -489,13 +490,13 @@ export class BoatAcpServer {
         if (currentModelVal === 'default') hasCurrentModel = true
         continue
       }
-      const groupName = ag.connected ? `${ag.name} ✓` : ag.name
+      const groupName = showChecks && ag.connected ? `${ag.name} ✓` : ag.name
       const opts = (ag.models || []).map(m => {
         const val = `${ag.id}/${m.id}`
         if (val === currentModelVal) hasCurrentModel = true
         const label = m.id === 'default'
           ? `${ag.name} · Default`
-          : `${ag.name} · ${m.label}${m.connected ? ' ✓' : ''}`
+          : `${ag.name} · ${m.label}${showChecks && m.connected ? ' ✓' : ''}`
         return { value: val, name: label }
       })
       if (opts.length > 0) {

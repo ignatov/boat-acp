@@ -101,6 +101,7 @@ Available directly inside the chat:
 | `BOAT_REASONING_EFFORT` | `default` | Default reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`) |
 | `BOAT_TTL` | `3600` | Auto-stop TTL in seconds |
 | `BOAT_ENVIRONMENT` | account default | Named Boat environment to attach to new sandboxes |
+| `BOAT_SHOW_ALL_MODELS` | `0` | Set to `1` to show all Boat harnesses/models even if their credentials are not connected yet |
 | `BOAT_ACP_STATE_FILE` | `~/.boat-acp/sessions.json` | Local session-to-sandbox mapping file |
 
 ## Development & Tests

@@ -196,9 +196,14 @@ export async function fetchConnectedCredentials(api) {
   return connected
 }
 
-/** Fetches live agent/model catalog from Boat and marks connected providers/models. */
-export async function fetchAgentCatalog(apiUrl = DEFAULT_API_URL, api = null) {
+/**
+ * Fetches live agent/model catalog from Boat.
+ * When Boat reports connected credentials (unless BOAT_SHOW_ALL_MODELS=1), filters agents and models
+ * down to only those actually usable with the user's configured Boat keys/subscriptions.
+ */
+export async function fetchAgentCatalog(apiUrl = DEFAULT_API_URL, api = null, { showAll = process.env.BOAT_SHOW_ALL_MODELS === '1' } = {}) {
   const connectedCreds = await fetchConnectedCredentials(api)
+  const filterToConnected = !showAll && connectedCreds.size > 0
   try {
     const res = await fetch(`${apiUrl}/api/provider-models`, { signal: AbortSignal.timeout(4000) })
     if (!res.ok) return { ...FALLBACK_CATALOG, connectedCreds }
@@ -214,7 +219,7 @@ export async function fetchAgentCatalog(apiUrl = DEFAULT_API_URL, api = null) {
       const native = rawModels.filter(
         m => m?.id && !m.id.includes(':') && !m.id.startsWith('us.anthropic.') && !m.id.startsWith('openai.'),
       )
-      const models = native.map(m => {
+      let models = native.map(m => {
         const creds = Array.isArray(m.credentialIds) ? m.credentialIds : []
         const isConnected = creds.some(c => connectedCreds.has(c))
         const supported = Array.isArray(m.reasoningEffort?.supported) && m.reasoningEffort.supported.length > 0
@@ -227,27 +232,34 @@ export async function fetchAgentCatalog(apiUrl = DEFAULT_API_URL, api = null) {
           connected: isConnected,
         }
       })
-      // Sort connected models to the top within each agent while preserving Boat order
-      models.sort((a, b) => Number(b.connected) - Number(a.connected))
+      if (filterToConnected) {
+        models = models.filter(m => m.connected)
+        if (models.length === 0) continue
+      } else {
+        models.sort((a, b) => Number(b.connected) - Number(a.connected))
+      }
       const agentConnected = models.some(m => m.connected)
       agents.push({
         id: cliName,
         name,
         connected: agentConnected,
-        models: [{ id: 'default', label: 'Default', reasoning: null, connected: agentConnected }, ...models],
+        models: filterToConnected
+          ? models
+          : [{ id: 'default', label: 'Default', reasoning: null, connected: agentConnected }, ...models],
       })
     }
 
-    // Put connected agents first, keeping Dashboard Default at the very top
-    agents.sort((a, b) => Number(b.connected) - Number(a.connected))
-    agents.unshift({
-      id: 'default',
-      name: 'Dashboard Default',
-      connected: connectedCreds.size > 0,
-      models: [{ id: 'default', label: 'Default', reasoning: null, connected: connectedCreds.size > 0 }],
-    })
+    if (!filterToConnected) {
+      agents.sort((a, b) => Number(b.connected) - Number(a.connected))
+      agents.unshift({
+        id: 'default',
+        name: 'Dashboard Default',
+        connected: connectedCreds.size > 0,
+        models: [{ id: 'default', label: 'Default', reasoning: null, connected: connectedCreds.size > 0 }],
+      })
+    }
 
-    return agents.length > 1 ? { connectedCreds, agents } : { ...FALLBACK_CATALOG, connectedCreds }
+    return agents.length > 0 ? { connectedCreds, agents, filtered: filterToConnected } : { ...FALLBACK_CATALOG, connectedCreds }
   } catch {
     return { ...FALLBACK_CATALOG, connectedCreds }
   }
