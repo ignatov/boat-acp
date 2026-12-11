@@ -11,8 +11,10 @@ Run coding agents (`Claude Code`, `Codex`, `pi`, `OpenCode`, `Prime Agent`, `Kim
 - **Native linked pickers in Air:** switch **Agent** (`Claude Code`, `Codex`, `pi`, `OpenCode`, `Prime Agent`, `Kimi Code`, `Mistral Vibe`, `Antigravity`), **Model** (dynamically filtered for the selected agent, with `✓` on connected credentials), **Reasoning** effort, **Machine Size** (`small` / `default` / `large` / `xlarge`), and **Snapshot** mid-session while keeping conversation memory.
 - **Discover all cloud sandboxes (`session/list`):** lists both local Air sessions and live Boat sandboxes (including ones started from CLI or GitHub Actions) so you can open and stream any of them directly.
 - **Live cost tracking (`usage_update`):** reports combined Boat VM + AI usage cost after each turn.
-- **Project-aware git workflow:** detects local repository/branch from `cwd`, shares workspace context on first turn, and provides `/push` and `/pull [apply]` to sync patches between your local checkout and the cloud VM.
-- **Lifecycle, archive & auto-stop (`session/archive`, `session/delete`, `BOAT_IDLE_TTL`):**
+- **Project-aware git workflow & auto-clone:** detects local repository/branch from `cwd`, automatically clones `origin` (and checks out your local branch) into `~/<repo>` when starting a fresh VM without a snapshot (`BOAT_AUTO_CLONE=1`), shares workspace context on first turn, and provides `/push` and `/pull [apply]` to sync patches between your local checkout and the cloud VM.
+- **Lifecycle, fork, rename, archive & auto-stop (`session/fork`, `session/set_title`, `session/archive`, `session/delete`, `BOAT_IDLE_TTL`):**
+  - Forking a session in Air (`session/fork` or `/fork`) calls `boat fork` to clone the VM disk **and** conversation memory into a second parallel VM — ideal for trying two approaches side-by-side.
+  - Renaming a session in Air (`session/set_title`) synchronously renames the Boat sandbox (`PATCH /sandboxes/{id}`).
   - Archiving a session in Air (`session/archive` or `/archive`) immediately stops & snapshots the Boat VM (zero billing while stopped; disk snapshot kept 14 days). Unarchiving (`session/unarchive`) brings it back and resumes seamlessly on the next prompt.
   - Deleting a session in Air (`session/delete` or `/delete`) permanently deletes the Boat VM and cleans up local state.
   - After every completed turn, `boat-acp` sets a server-side idle auto-stop TTL (`BOAT_IDLE_TTL`, default 15 min) via Boat's API so finished containers automatically stop & snapshot even if Air is closed or your laptop sleeps.
@@ -85,6 +87,7 @@ Available directly inside the chat:
 | `/desktop` | Get a clickable browser URL to the sandbox's Linux desktop |
 | `/push` | Push local uncommitted `git diff HEAD` into the sandbox repository (`~/<repo>`) |
 | `/pull [apply]` | Pull git diff from the sandbox repository as a local patch (pass `apply` to run `git apply` locally) |
+| `/fork` | Fork the current sandbox (disk + conversation memory) into a second parallel VM |
 | `/new` | Start a fresh agent conversation in the same sandbox (keeps files on disk) |
 | `/attach <bx_id>` | Attach the current chat to an existing Boat sandbox (replays history & streams live) |
 | `/stop` | Stop and snapshot the current sandbox |
@@ -107,6 +110,7 @@ Available directly inside the chat:
 | `BOAT_REASONING_EFFORT` | `default` | Default reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`) |
 | `BOAT_TTL` | `3600` | Active auto-stop TTL in seconds (extended while turns run) |
 | `BOAT_IDLE_TTL` | `900` | Server-side auto-stop TTL in seconds applied after a turn finishes (set `0` to disable shrinking) |
+| `BOAT_AUTO_CLONE` | `1` | Auto-clone local git `origin` + branch into `~/<repo>` when creating a fresh VM without a snapshot (set `0` to disable) |
 | `BOAT_ENVIRONMENT` | account default | Named Boat environment to attach to new sandboxes |
 | `BOAT_SHOW_ALL_MODELS` | `0` | Set to `1` to show all Boat harnesses/models even if their credentials are not connected yet |
 | `BOAT_ACP_STATE_FILE` | `~/.boat-acp/sessions.json` | Local session-to-sandbox mapping file |

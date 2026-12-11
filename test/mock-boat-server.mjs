@@ -125,6 +125,26 @@ export function startMockBoatServer({ port = 0, slowDelayMs = 2500 } = {}) {
         return sendJson(res, 200, { ok: true, id: sandboxId, sandbox: sb })
       }
 
+      if (method === 'POST' && sub === '/fork') {
+        const body = await readJson(req)
+        const forkId = makeId()
+        const forkedSb = {
+          ...sb,
+          id: forkId,
+          name: body.name || `${sb.name}-fork`,
+          state: 'ready',
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        }
+        sandboxes.set(forkId, forkedSb)
+        eventsBySandbox.set(forkId, [...(eventsBySandbox.get(sandboxId) || [])])
+        return sendJson(res, 202, { ok: true, type: 'sandbox.forked', id: forkId, sandbox: forkedSb, status: 'ready' })
+      }
+
+      if (method === 'POST' && sub === '/commands') {
+        return sendJson(res, 200, { ok: true, exitCode: 0, stdout: '', stderr: '' })
+      }
+
       if (method === 'GET' && sub === '/usage') {
         return sendJson(res, 200, { sandboxId, dollars: 0.001, seconds: 10 })
       }

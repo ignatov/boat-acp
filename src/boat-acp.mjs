@@ -25,7 +25,7 @@ import { extractToolLocations, formatToolResultText, formatToolTitle, inferToolK
 
 export { extractToolLocations, formatToolResultText, formatToolTitle, inferToolKind }
 
-const VERSION = '0.4.0'
+const VERSION = '0.5.0'
 
 const VALID_ARCHIVE_FILTERS = new Set(['exclude', 'include', 'only'])
 
@@ -36,6 +36,7 @@ const AVAILABLE_COMMANDS = [
   { name: 'desktop', description: 'Get a browser link to the cloud sandbox Linux desktop' },
   { name: 'push', description: 'Push local uncommitted git changes into the sandbox repository' },
   { name: 'pull', description: 'Pull git changes from the sandbox as a local patch (pass "apply" to apply)', input: { hint: '[apply]' } },
+  { name: 'fork', description: 'Fork the current Boat sandbox into an independent parallel copy (disk + memory)' },
   { name: 'new', description: 'Start a fresh agent conversation in the same sandbox' },
   { name: 'attach', description: 'Attach this chat to an existing Boat sandbox ID', input: { hint: '<bx_xxxxxxxx>' } },
   { name: 'stop', description: 'Stop and snapshot the current Boat sandbox' },
@@ -171,6 +172,7 @@ export class BoatAcpServer {
       snapshot: defaults.snapshot || process.env.BOAT_SNAPSHOT || 'none',
       ttlSeconds: Number(defaults.ttlSeconds ?? process.env.BOAT_TTL ?? 3600),
       idleTtlSeconds: Number(defaults.idleTtlSeconds ?? process.env.BOAT_IDLE_TTL ?? 900),
+      autoClone: defaults.autoClone ?? process.env.BOAT_AUTO_CLONE !== '0',
       environment: defaults.environment || process.env.BOAT_ENVIRONMENT || undefined,
     }
     this.catalog = FALLBACK_CATALOG
@@ -195,7 +197,7 @@ export class BoatAcpServer {
           agentCapabilities: {
             loadSession: true,
             promptCapabilities: { image: true },
-            sessionCapabilities: { list: {}, close: {}, archive: {}, delete: {} },
+            sessionCapabilities: { list: {}, close: {}, archive: {}, delete: {}, fork: {}, setTitle: {} },
           },
           authMethods: [],
         }
@@ -255,6 +257,13 @@ export class BoatAcpServer {
         const sessionId = ctx.params?.sessionId
         await this.deleteSession(sessionId)
         return {}
+      })
+      .onRequest(methods.agent.session.fork, async ctx => {
+        await this.refreshCatalog()
+        return await this.forkSession(ctx.params)
+      })
+      .onRequest(methods.agent.session.setTitle, async ctx => {
+        return await this.setSessionTitle(ctx.params)
       })
       .onRequest(methods.agent.session.load, async ctx => {
         await this.refreshCatalog()
@@ -463,6 +472,139 @@ export class BoatAcpServer {
       }
     }
     this.store.delete(sessionId)
+  }
+
+  /**
+   * Forks an existing session into a brand-new independent session (and Boat sandbox via `api.fork()` when one
+   * exists, copying both disk state and native harness conversation memory).
+   * Rejects any fabricated `cursorId` with `-32602` per ACP-CURSOR-003.
+   */
+  async forkSession(params) {
+    if (params?.cursorId != null && params.cursorId !== '') {
+      throw RequestError.invalidParams(`Unknown cursorId: ${params.cursorId}`)
+    }
+    const sourceId = params?.sessionId
+    const source = normalizeSession(this.store.get(sourceId))
+    if (!source) {
+      throw RequestError.sessionNotFound(sourceId)
+    }
+
+    const newSessionId = `boat-${randomUUID()}`
+    const cwd = params?.cwd || source.cwd || process.cwd()
+    const gitContext = cwd === source.cwd ? source.gitContext : await detectGitContext(cwd)
+    let forkedSandboxId = null
+    let title = source.title ? `${source.title} (fork)` : 'Boat Cloud (fork)'
+
+    if (source.sandboxId && this.api?.fork) {
+      const forkName = `${(source.title || source.sandboxId).replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 48)}-fork`
+      const forked = await this.api.fork({
+        sandboxId: source.sandboxId,
+        forkRequest: {
+          type: source.size || this.defaults.size,
+          ttlSeconds: this.defaults.ttlSeconds,
+          name: forkName,
+          labels: {
+            source: 'boat-acp',
+            session: newSessionId.slice(0, 48),
+            forked_from: source.sandboxId,
+          },
+        },
+      })
+      forkedSandboxId = forked?.id || forked?.sandbox?.id || null
+      if (forkedSandboxId) {
+        await waitUntilReady(this.api, forkedSandboxId, { timeoutMs: 180000 })
+        title = `${forkName} (${forkedSandboxId})`
+      }
+    }
+
+    const record = this.store.set(newSessionId, {
+      sandboxId: forkedSandboxId,
+      conversationId: forkedSandboxId ? source.conversationId || null : null,
+      archived: false,
+      provider: source.provider,
+      model: source.model,
+      thinking: source.thinking,
+      size: source.size || this.defaults.size,
+      snapshot: source.snapshot || this.resolveDefaultSnapshot(),
+      cwd,
+      gitContext,
+      contextHintSent: Boolean(forkedSandboxId),
+      title,
+      forkedFrom: sourceId,
+      createdAt: new Date().toISOString(),
+    })
+    this.openSessions.add(newSessionId)
+    queueMicrotask(() => {
+      this.sendAvailableCommands(newSessionId).catch(() => {})
+      this.notify(newSessionId, { sessionUpdate: 'session_info_update', title: record.title }).catch(() => {})
+    })
+    return { sessionId: newSessionId, configOptions: this.configOptionsFor(record) }
+  }
+
+  /**
+   * Renames a session and synchronously renames its attached Boat sandbox (`PATCH /sandboxes/{id}`).
+   */
+  async setSessionTitle(params) {
+    const sessionId = params?.sessionId
+    const session = this.store.get(sessionId)
+    if (!session) throw RequestError.sessionNotFound(sessionId)
+    if (typeof params?.title !== 'string') {
+      throw RequestError.invalidParams('title must be a non-empty string')
+    }
+    const normalized = params.title.trim().replace(/\s+/g, ' ').slice(0, 120)
+    if (!normalized) {
+      throw RequestError.invalidParams('title must not be empty')
+    }
+    this.store.update(sessionId, { title: normalized })
+    if (session.sandboxId && this.api?.update) {
+      try {
+        await this.api.update({
+          sandboxId: session.sandboxId,
+          updateSandboxRequest: { name: normalized },
+        })
+      } catch {
+        // best-effort remote rename
+      }
+    }
+    await this.notify(sessionId, { sessionUpdate: 'session_info_update', title: normalized }).catch(() => {})
+    return { title: normalized }
+  }
+
+  /**
+   * When starting a fresh sandbox without a saved snapshot (`snapshot: none`), automatically clones the local
+   * git `origin` repository and checks out the local branch into `/home/user/<repoName>` if not already present.
+   */
+  async autoCloneRepoIfNeeded(sessionId, sandboxId, session) {
+    if (!this.defaults.autoClone) return
+    if (session.snapshot && session.snapshot !== 'none') return
+    const git = session.gitContext
+    if (!git?.remoteUrl || !git?.repoName || !this.api?.command) return
+
+    const remoteDir = `/home/user/${git.repoName}`
+    const branchPart = git.branch && git.branch !== 'HEAD'
+      ? ` && (git -C ${shQuote(remoteDir)} checkout ${shQuote(git.branch)} 2>/dev/null || git -C ${shQuote(remoteDir)} checkout -b ${shQuote(git.branch)} 2>/dev/null || true)`
+      : ''
+    const cmd =
+      `if [ -d ${shQuote(remoteDir)}/.git ]; then echo "ALREADY_PRESENT"; ` +
+      `else git clone --depth 50 ${shQuote(git.remoteUrl)} ${shQuote(remoteDir)}${branchPart}; fi`
+    try {
+      const res = await execCommand(this.api, sandboxId, cmd, undefined, 120)
+      if (res.exitCode === 0) {
+        if (!(res.stdout || '').includes('ALREADY_PRESENT')) {
+          await this.sendAgentText(
+            sessionId,
+            `Cloned \`${git.repoName}\`${git.branch ? ` (branch \`${git.branch}\`)` : ''} into \`~/${git.repoName}\`.\n`,
+          )
+        }
+      } else {
+        await this.sendAgentText(
+          sessionId,
+          `*(Could not auto-clone \`${git.remoteUrl}\` — connect GitHub on [Boat Dashboard → Environment](${this.auth.apiUrl}/dashboard?tab=environment) or pick a saved snapshot.)*\n`,
+        )
+      }
+    } catch {
+      // non-fatal; continue with the user's prompt
+    }
   }
 
   /** Extends the sandbox's server-side TTL before an active turn so long work is never interrupted. */
@@ -862,6 +1004,7 @@ export class BoatAcpServer {
       sessionId,
       `Sandbox \`${sandboxId}\` ready — \`boat ssh ${sandboxId}\` · [dashboard](${this.auth.apiUrl}/dashboard)\n\n`,
     )
+    await this.autoCloneRepoIfNeeded(sessionId, sandboxId, updated)
     return updated
   }
 
@@ -1434,6 +1577,26 @@ export class BoatAcpServer {
         this.attachBackgroundIfRunning(sessionId, updated).catch(() => {})
       } catch (err) {
         await this.sendAgentText(sessionId, `Failed to attach to \`${arg}\`: ${await formatBoatError(err)}\n`)
+      }
+      return true
+    }
+
+    if (cmd === '/fork') {
+      if (!session.sandboxId) {
+        await this.sendAgentText(sessionId, 'No sandbox is attached to this chat yet — send a prompt first before forking.\n')
+        return true
+      }
+      try {
+        await this.sendAgentText(sessionId, `Forking sandbox \`${session.sandboxId}\` (disk + conversation memory)…\n`)
+        const forked = await this.forkSession({ sessionId, cwd: session.cwd })
+        const rec = this.store.get(forked.sessionId)
+        await this.sendAgentText(
+          sessionId,
+          `Forked into new session \`${forked.sessionId}\` · sandbox \`${rec?.sandboxId}\` — \`boat ssh ${rec?.sandboxId}\`.\n` +
+          `Open it from Air's session list or attach with \`/attach ${rec?.sandboxId}\`.\n`,
+        )
+      } catch (err) {
+        await this.sendAgentText(sessionId, `Failed to fork: ${await formatBoatError(err)}\n`)
       }
       return true
     }

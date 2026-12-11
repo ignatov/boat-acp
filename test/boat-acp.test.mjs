@@ -205,6 +205,8 @@ test('offline ACP protocol: capabilities, linked Agent/Model, session/list, synt
   const stoppedIds = []
   const deletedIds = []
   const updatedTtls = []
+  const forkedFrom = []
+  const commandsRun = []
   const mockApi = {
     async listSavedSnapshots() {
       return { snapshots: [{ name: 'dev-warm' }] }
@@ -218,6 +220,14 @@ test('offline ACP protocol: capabilities, linked Agent/Model, session/list, synt
     },
     async get({ sandboxId }) {
       return { sandbox: { id: sandboxId, name: 'ci-worker', state: 'ready', health: 'ok', type: 'large', vcpu: 8, memoryGB: 16 } }
+    },
+    async fork({ sandboxId, forkRequest }) {
+      forkedFrom.push({ sandboxId, ...forkRequest })
+      return { id: 'bx_fork9999', sandbox: { id: 'bx_fork9999', state: 'ready' } }
+    },
+    async command({ sandboxId, command, commandRequest }) {
+      commandsRun.push({ sandboxId, command: command || commandRequest?.command })
+      return { exitCode: 0, stdout: 'Cloning...', stderr: '' }
     },
     async stop({ sandboxId }) {
       stoppedIds.push(sandboxId)
@@ -303,6 +313,8 @@ test('offline ACP protocol: capabilities, linked Agent/Model, session/list, synt
     assert.deepEqual(init.agentCapabilities.sessionCapabilities.list, {})
     assert.deepEqual(init.agentCapabilities.sessionCapabilities.archive, {})
     assert.deepEqual(init.agentCapabilities.sessionCapabilities.delete, {})
+    assert.deepEqual(init.agentCapabilities.sessionCapabilities.fork, {})
+    assert.deepEqual(init.agentCapabilities.sessionCapabilities.setTitle, {})
 
     // session/list includes unattached cloud sandboxes
     const listed = await clientConn.agent.request(methods.agent.session.list, {})
@@ -467,6 +479,50 @@ test('offline ACP protocol: capabilities, linked Agent/Model, session/list, synt
     // 6. Idle auto-stop helper updates server-side TTL to idleTtlSeconds (900s default)
     await server.scheduleIdleAutoStop('bx_abcd1234')
     assert.ok(updatedTtls.some(u => u.sandboxId === 'bx_abcd1234' && u.ttlSeconds === 900))
+
+    // 6b. session/set_title normalizes title & renames Boat sandbox synchronously; empty title -> -32602
+    const renamed = await clientConn.agent.request(methods.agent.session.setTitle, {
+      sessionId: 'boat-sandbox-bx_abcd1234',
+      title: '  Fix   issue  #2051  ',
+    })
+    assert.equal(renamed.title, 'Fix issue #2051')
+    assert.ok(updatedTtls.some(u => u.sandboxId === 'bx_abcd1234' && u.name === 'Fix issue #2051'))
+    await assert.rejects(
+      clientConn.agent.request(methods.agent.session.setTitle, { sessionId: 'boat-sandbox-bx_abcd1234', title: '   ' }),
+      err => err?.code === -32602,
+    )
+
+    // 6c. session/fork forks attached Boat sandbox into a parallel VM & rejects unissued cursorId with -32602
+    await assert.rejects(
+      clientConn.agent.request(methods.agent.session.fork, {
+        sessionId: 'boat-sandbox-bx_abcd1234',
+        cwd: tempHome,
+        cursorId: '_tck_fake_cursor',
+      }),
+      err => err?.code === -32602,
+    )
+    const forkedRes = await clientConn.agent.request(methods.agent.session.fork, {
+      sessionId: 'boat-sandbox-bx_abcd1234',
+      cwd: tempHome,
+    })
+    assert.match(forkedRes.sessionId, /^boat-/)
+    assert.equal(forkedFrom.length, 1)
+    assert.equal(forkedFrom[0].sandboxId, 'bx_abcd1234')
+    assert.equal(store.get(forkedRes.sessionId).sandboxId, 'bx_fork9999')
+
+    // 6d. autoCloneRepoIfNeeded clones origin + branch when snapshot is 'none', skips when snapshot is set
+    await server.autoCloneRepoIfNeeded(created.sessionId, 'bx_fork9999', {
+      snapshot: 'none',
+      gitContext: { repoName: 'demo', remoteUrl: 'https://github.com/example/demo.git', branch: 'feat-x' },
+    })
+    assert.equal(commandsRun.length, 1)
+    assert.match(commandsRun[0].command, /git clone --depth 50 'https:\/\/github\.com\/example\/demo\.git' '\/home\/user\/demo'/)
+    assert.match(commandsRun[0].command, /checkout 'feat-x'/)
+    await server.autoCloneRepoIfNeeded(created.sessionId, 'bx_fork9999', {
+      snapshot: 'dev-warm',
+      gitContext: { repoName: 'demo', remoteUrl: 'https://github.com/example/demo.git', branch: 'feat-x' },
+    })
+    assert.equal(commandsRun.length, 1, 'skipped auto-clone when booting from saved snapshot')
 
     // 7. session/delete permanently deletes the Boat sandbox and hides session under all archive filters
     await clientConn.agent.request(methods.agent.session.delete, { sessionId: 'boat-sandbox-bx_abcd1234' })
