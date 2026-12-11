@@ -88,6 +88,13 @@ export class SessionStore {
     return this.set(sessionId, { ...existing, ...patch })
   }
 
+  delete(sessionId) {
+    if (!(sessionId in this.sessions)) return false
+    delete this.sessions[sessionId]
+    this.#save()
+    return true
+  }
+
   all() {
     return Object.entries(this.sessions).map(([id, rec]) => ({ sessionId: id, ...rec }))
   }

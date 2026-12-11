@@ -12,6 +12,10 @@ Run coding agents (`Claude Code`, `Codex`, `pi`, `OpenCode`, `Prime Agent`, `Kim
 - **Discover all cloud sandboxes (`session/list`):** lists both local Air sessions and live Boat sandboxes (including ones started from CLI or GitHub Actions) so you can open and stream any of them directly.
 - **Live cost tracking (`usage_update`):** reports combined Boat VM + AI usage cost after each turn.
 - **Project-aware git workflow:** detects local repository/branch from `cwd`, shares workspace context on first turn, and provides `/push` and `/pull [apply]` to sync patches between your local checkout and the cloud VM.
+- **Lifecycle, archive & auto-stop (`session/archive`, `session/delete`, `BOAT_IDLE_TTL`):**
+  - Archiving a session in Air (`session/archive` or `/archive`) immediately stops & snapshots the Boat VM (zero billing while stopped; disk snapshot kept 14 days). Unarchiving (`session/unarchive`) brings it back and resumes seamlessly on the next prompt.
+  - Deleting a session in Air (`session/delete` or `/delete`) permanently deletes the Boat VM and cleans up local state.
+  - After every completed turn, `boat-acp` sets a server-side idle auto-stop TTL (`BOAT_IDLE_TTL`, default 15 min) via Boat's API so finished containers automatically stop & snapshot even if Air is closed or your laptop sleeps.
 - **Steering, cancellation & automatic recovery across all harnesses:**
   - Sending a message while a turn is running steers it (`boat steer`); Stop cancels only that conversation (`boat interrupt`).
   - If an inner harness dies after idle (e.g. `ACP connection closed`), `boat-acp` resets the conversation and retries automatically in the **same sandbox** (keeping all files on disk).
@@ -84,6 +88,8 @@ Available directly inside the chat:
 | `/new` | Start a fresh agent conversation in the same sandbox (keeps files on disk) |
 | `/attach <bx_id>` | Attach the current chat to an existing Boat sandbox (replays history & streams live) |
 | `/stop` | Stop and snapshot the current sandbox |
+| `/archive` | Stop & snapshot the sandbox and archive the session (same as Air's Archive action) |
+| `/delete` | Permanently delete the sandbox and remove the session (same as Air's Delete action) |
 | `/recover` | Recover an unresponsive sandbox (restarts agent/machine, keeps disk) |
 | `/snapshot <name>` | Save the current sandbox as a named Boat snapshot |
 | `/list` | List active Boat sandboxes |
@@ -99,7 +105,8 @@ Available directly inside the chat:
 | `BOAT_TYPE` | `large` | Default VM size (`small`, `default`, `large`, `xlarge`) |
 | `BOAT_PROVIDER` / `BOAT_MODEL` | `default` | Default harness and model (or `BOAT_MODEL_CHOICE=provider/model`) |
 | `BOAT_REASONING_EFFORT` | `default` | Default reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`) |
-| `BOAT_TTL` | `3600` | Auto-stop TTL in seconds |
+| `BOAT_TTL` | `3600` | Active auto-stop TTL in seconds (extended while turns run) |
+| `BOAT_IDLE_TTL` | `900` | Server-side auto-stop TTL in seconds applied after a turn finishes (set `0` to disable shrinking) |
 | `BOAT_ENVIRONMENT` | account default | Named Boat environment to attach to new sandboxes |
 | `BOAT_SHOW_ALL_MODELS` | `0` | Set to `1` to show all Boat harnesses/models even if their credentials are not connected yet |
 | `BOAT_ACP_STATE_FILE` | `~/.boat-acp/sessions.json` | Local session-to-sandbox mapping file |

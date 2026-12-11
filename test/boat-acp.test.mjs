@@ -202,6 +202,9 @@ test('offline ACP protocol: capabilities, linked Agent/Model, session/list, synt
   const tempHome = mkdtempSync(join(tmpdir(), 'boat-acp-offline-'))
   const store = new SessionStore(join(tempHome, 'sessions.json'))
   const writtenFiles = []
+  const stoppedIds = []
+  const deletedIds = []
+  const updatedTtls = []
   const mockApi = {
     async listSavedSnapshots() {
       return { snapshots: [{ name: 'dev-warm' }] }
@@ -215,6 +218,18 @@ test('offline ACP protocol: capabilities, linked Agent/Model, session/list, synt
     },
     async get({ sandboxId }) {
       return { sandbox: { id: sandboxId, name: 'ci-worker', state: 'ready', health: 'ok', type: 'large', vcpu: 8, memoryGB: 16 } }
+    },
+    async stop({ sandboxId }) {
+      stoppedIds.push(sandboxId)
+      return { ok: true }
+    },
+    async deleteSandbox({ sandboxId }) {
+      deletedIds.push(sandboxId)
+      return { ok: true }
+    },
+    async update({ sandboxId, updateSandboxRequest }) {
+      updatedTtls.push({ sandboxId, ...updateSandboxRequest })
+      return { ok: true }
     },
     async events() {
       return {
@@ -286,6 +301,8 @@ test('offline ACP protocol: capabilities, linked Agent/Model, session/list, synt
     assert.equal(init.agentCapabilities.loadSession, true)
     assert.equal(init.agentCapabilities.promptCapabilities.image, true)
     assert.deepEqual(init.agentCapabilities.sessionCapabilities.list, {})
+    assert.deepEqual(init.agentCapabilities.sessionCapabilities.archive, {})
+    assert.deepEqual(init.agentCapabilities.sessionCapabilities.delete, {})
 
     // session/list includes unattached cloud sandboxes
     const listed = await clientConn.agent.request(methods.agent.session.list, {})
@@ -431,6 +448,34 @@ test('offline ACP protocol: capabilities, linked Agent/Model, session/list, synt
       }),
       err => err?.code === -32002 && err?.data?.sessionId === 'never-created-session',
     )
+
+    // 5. Archive stops VM & moves session to archived=only; unarchive brings it back; invalid filter -> -32602
+    await assert.rejects(
+      clientConn.agent.request(methods.agent.session.list, { archived: '_invalid_filter' }),
+      err => err?.code === -32602,
+    )
+    await clientConn.agent.request(methods.agent.session.archive, { sessionId: 'boat-sandbox-bx_abcd1234' })
+    assert.ok(stoppedIds.includes('bx_abcd1234'), 'archiving stopped the attached Boat sandbox')
+    const defaultAfterArchive = await clientConn.agent.request(methods.agent.session.list, { cwd: tempHome })
+    assert.ok(!defaultAfterArchive.sessions.some(s => s.sessionId === 'boat-sandbox-bx_abcd1234'))
+    const onlyArchived = await clientConn.agent.request(methods.agent.session.list, { cwd: tempHome, archived: 'only' })
+    assert.ok(onlyArchived.sessions.some(s => s.sessionId === 'boat-sandbox-bx_abcd1234' && s.archived === true))
+    await clientConn.agent.request(methods.agent.session.unarchive, { sessionId: 'boat-sandbox-bx_abcd1234' })
+    const defaultAfterUnarchive = await clientConn.agent.request(methods.agent.session.list, { cwd: tempHome })
+    assert.ok(defaultAfterUnarchive.sessions.some(s => s.sessionId === 'boat-sandbox-bx_abcd1234' && s.archived === false))
+
+    // 6. Idle auto-stop helper updates server-side TTL to idleTtlSeconds (900s default)
+    await server.scheduleIdleAutoStop('bx_abcd1234')
+    assert.ok(updatedTtls.some(u => u.sandboxId === 'bx_abcd1234' && u.ttlSeconds === 900))
+
+    // 7. session/delete permanently deletes the Boat sandbox and hides session under all archive filters
+    await clientConn.agent.request(methods.agent.session.delete, { sessionId: 'boat-sandbox-bx_abcd1234' })
+    assert.ok(deletedIds.includes('bx_abcd1234'), 'deleting removed the attached Boat sandbox')
+    const includeAfterDelete = await clientConn.agent.request(methods.agent.session.list, { cwd: tempHome, archived: 'include' })
+    assert.ok(!includeAfterDelete.sessions.some(s => s.sessionId === 'boat-sandbox-bx_abcd1234'))
+    // Deleting unknown session succeeds silently (ACP-DELETE-002)
+    await clientConn.agent.request(methods.agent.session.delete, { sessionId: 'never-created-session' })
+
     await clientConn.agent.request(methods.agent.session.close, { sessionId: created.sessionId })
     await assert.rejects(
       clientConn.agent.request(methods.agent.session.prompt, {

@@ -25,7 +25,9 @@ import { extractToolLocations, formatToolResultText, formatToolTitle, inferToolK
 
 export { extractToolLocations, formatToolResultText, formatToolTitle, inferToolKind }
 
-const VERSION = '0.3.0'
+const VERSION = '0.4.0'
+
+const VALID_ARCHIVE_FILTERS = new Set(['exclude', 'include', 'only'])
 
 const AVAILABLE_COMMANDS = [
   { name: 'agent', description: 'Switch coding agent harness and optional model (keeps thread)', input: { hint: '<claude|codex|pi|opencode|prime|kimi|mistral|antigravity> [model]' } },
@@ -37,6 +39,8 @@ const AVAILABLE_COMMANDS = [
   { name: 'new', description: 'Start a fresh agent conversation in the same sandbox' },
   { name: 'attach', description: 'Attach this chat to an existing Boat sandbox ID', input: { hint: '<bx_xxxxxxxx>' } },
   { name: 'stop', description: 'Stop and snapshot the current Boat sandbox' },
+  { name: 'archive', description: 'Stop & snapshot the Boat sandbox and archive this session' },
+  { name: 'delete', description: 'Permanently delete the Boat sandbox and remove this session' },
   { name: 'recover', description: 'Recover an unresponsive Boat sandbox (restarts agent/machine, keeps disk)' },
   { name: 'snapshot', description: 'Save the current sandbox as a named snapshot', input: { hint: '<name>' } },
   { name: 'list', description: 'List your Boat sandboxes' },
@@ -165,7 +169,8 @@ export class BoatAcpServer {
       thinking: defaults.thinking || process.env.BOAT_REASONING_EFFORT || 'default',
       size: defaults.size || process.env.BOAT_TYPE || 'large',
       snapshot: defaults.snapshot || process.env.BOAT_SNAPSHOT || 'none',
-      ttlSeconds: Number(defaults.ttlSeconds || process.env.BOAT_TTL || 3600),
+      ttlSeconds: Number(defaults.ttlSeconds ?? process.env.BOAT_TTL ?? 3600),
+      idleTtlSeconds: Number(defaults.idleTtlSeconds ?? process.env.BOAT_IDLE_TTL ?? 900),
       environment: defaults.environment || process.env.BOAT_ENVIRONMENT || undefined,
     }
     this.catalog = FALLBACK_CATALOG
@@ -190,7 +195,7 @@ export class BoatAcpServer {
           agentCapabilities: {
             loadSession: true,
             promptCapabilities: { image: true },
-            sessionCapabilities: { list: {}, close: {} },
+            sessionCapabilities: { list: {}, close: {}, archive: {}, delete: {} },
           },
           authMethods: [],
         }
@@ -199,8 +204,12 @@ export class BoatAcpServer {
         if (ctx.params?.cursor != null && ctx.params.cursor !== '') {
           throw RequestError.invalidParams(`Unknown cursor: ${ctx.params.cursor}`)
         }
+        const archivedFilter = ctx.params?.archived == null ? 'exclude' : ctx.params.archived
+        if (typeof archivedFilter !== 'string' || !VALID_ARCHIVE_FILTERS.has(archivedFilter)) {
+          throw RequestError.invalidParams(`Unsupported archived filter: ${archivedFilter}`)
+        }
         const filterCwd = ctx.params?.cwd || null
-        return { sessions: await this.listSessions(filterCwd) }
+        return { sessions: await this.listSessions(filterCwd, archivedFilter) }
       })
       .onRequest(methods.agent.session.new, async ctx => {
         await this.refreshCatalog()
@@ -213,6 +222,7 @@ export class BoatAcpServer {
         const session = this.store.set(sessionId, {
           sandboxId: null,
           conversationId: null,
+          archived: false,
           provider: initialChoice.provider,
           model: initialChoice.model,
           thinking: this.defaults.thinking,
@@ -230,6 +240,21 @@ export class BoatAcpServer {
           this.notify(sessionId, { sessionUpdate: 'session_info_update', title: session.title }).catch(() => {})
         })
         return { sessionId, configOptions: this.configOptionsFor(session) }
+      })
+      .onRequest(methods.agent.session.archive, async ctx => {
+        const sessionId = ctx.params?.sessionId
+        await this.archiveSession(sessionId)
+        return {}
+      })
+      .onRequest(methods.agent.session.unarchive, async ctx => {
+        const sessionId = ctx.params?.sessionId
+        await this.unarchiveSession(sessionId)
+        return {}
+      })
+      .onRequest(methods.agent.session.delete, async ctx => {
+        const sessionId = ctx.params?.sessionId
+        await this.deleteSession(sessionId)
+        return {}
       })
       .onRequest(methods.agent.session.load, async ctx => {
         await this.refreshCatalog()
@@ -315,19 +340,28 @@ export class BoatAcpServer {
   }
 
   /** Combines locally tracked ACP sessions and live Boat cloud sandboxes for `session/list`. */
-  async listSessions(filterCwd = null) {
+  async listSessions(filterCwd = null, archivedFilter = 'exclude') {
     const result = []
     const knownSandboxIds = new Set()
 
+    const matchesArchive = isArchived => {
+      if (archivedFilter === 'include') return true
+      if (archivedFilter === 'only') return isArchived
+      return !isArchived
+    }
+
     for (const rec of this.store.all()) {
       const cwd = rec.cwd || process.cwd()
-      if (filterCwd && cwd !== filterCwd) continue
+      const isArchived = Boolean(rec.archived)
       if (rec.sandboxId) knownSandboxIds.add(rec.sandboxId)
+      if (filterCwd && cwd !== filterCwd) continue
+      if (!matchesArchive(isArchived)) continue
       result.push({
         sessionId: rec.sessionId,
         cwd,
         title: rec.title || (rec.sandboxId ? `Boat (${rec.sandboxId})` : 'Boat Cloud'),
         updatedAt: rec.updatedAt || rec.createdAt || new Date().toISOString(),
+        archived: isArchived,
       })
     }
 
@@ -336,11 +370,14 @@ export class BoatAcpServer {
         const res = await this.api.sandboxes({ limit: 50 })
         for (const sb of res?.sandboxes || []) {
           if (!sb?.id || knownSandboxIds.has(sb.id)) continue
+          const isArchived = sb.state === 'stopped' || sb.state === 'archived'
+          if (!matchesArchive(isArchived)) continue
           result.push({
             sessionId: `boat-sandbox-${sb.id}`,
             cwd: process.cwd(),
             title: `${sb.name || sb.id} (${sb.id} · ${sb.state || 'cloud'})`,
             updatedAt: sb.updatedAt || sb.createdAt || new Date().toISOString(),
+            archived: isArchived,
           })
         }
       } catch {
@@ -350,6 +387,111 @@ export class BoatAcpServer {
 
     result.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
     return result
+  }
+
+  /**
+   * Archives a session: stops & snapshots the attached Boat sandbox immediately (stopping billing while keeping
+   * the 14-day disk snapshot) and hides the session from default `session/list`. Idempotent per ACP-ARCHIVE-005.
+   */
+  async archiveSession(sessionId) {
+    let session = this.store.get(sessionId)
+    if (!session) {
+      const syntheticSandboxId = sandboxIdFromSessionId(sessionId)
+      if (!syntheticSandboxId) throw RequestError.sessionNotFound(sessionId)
+      try {
+        const info = await this.api.get({ sandboxId: syntheticSandboxId })
+        const sb = info?.sandbox || info
+        session = this.store.set(sessionId, {
+          sandboxId: syntheticSandboxId,
+          conversationId: null,
+          archived: false,
+          provider: this.defaults.provider,
+          model: this.defaults.model,
+          thinking: this.defaults.thinking,
+          size: sb?.type || this.defaults.size,
+          snapshot: this.resolveDefaultSnapshot(),
+          cwd: process.cwd(),
+          title: sb?.name ? `${sb.name} (${syntheticSandboxId})` : `Boat · ${syntheticSandboxId}`,
+          createdAt: new Date().toISOString(),
+        })
+      } catch {
+        throw RequestError.sessionNotFound(sessionId)
+      }
+    }
+    this.stopBackgroundStream(sessionId)
+    const active = this.activeTurns.get(sessionId)
+    if (active) {
+      active.abort.abort()
+      this.activeTurns.delete(sessionId)
+    }
+    if (session.sandboxId && this.api?.stop) {
+      try {
+        await this.api.stop({ sandboxId: session.sandboxId })
+      } catch {
+        // already stopped or gone — still archive cleanly
+      }
+    }
+    this.store.update(sessionId, { archived: true })
+  }
+
+  /** Unarchives a previously archived session so it reappears in default `session/list`. Idempotent per ACP-ARCHIVE-005. */
+  async unarchiveSession(sessionId) {
+    const session = this.store.get(sessionId)
+    if (!session) throw RequestError.sessionNotFound(sessionId)
+    this.store.update(sessionId, { archived: false })
+  }
+
+  /**
+   * Permanently deletes a session and its attached Boat sandbox (`deleteSandbox`).
+   * Succeeds silently for unknown session IDs per ACP-DELETE-002.
+   */
+  async deleteSession(sessionId) {
+    const session = this.store.get(sessionId)
+    const sandboxId = session?.sandboxId || sandboxIdFromSessionId(sessionId)
+    this.openSessions.delete(sessionId)
+    this.stopBackgroundStream(sessionId)
+    const active = this.activeTurns.get(sessionId)
+    if (active) {
+      active.abort.abort()
+      this.activeTurns.delete(sessionId)
+    }
+    if (sandboxId && this.api?.deleteSandbox) {
+      try {
+        await this.api.deleteSandbox({ sandboxId })
+      } catch {
+        // already deleted or missing
+      }
+    }
+    this.store.delete(sessionId)
+  }
+
+  /** Extends the sandbox's server-side TTL before an active turn so long work is never interrupted. */
+  async extendActiveAutoStop(sandboxId) {
+    if (!sandboxId || !this.api?.update || !this.defaults.ttlSeconds || this.defaults.ttlSeconds <= 0) return
+    try {
+      await this.api.update({
+        sandboxId,
+        updateSandboxRequest: { ttlSeconds: this.defaults.ttlSeconds, extendOnly: true },
+      })
+    } catch {
+      // best-effort TTL extend
+    }
+  }
+
+  /**
+   * Sets a shorter server-side auto-stop deadline (`BOAT_IDLE_TTL`, default 15 min) once a turn finishes,
+   * so Boat stops & snapshots the container automatically even if Air is closed or the laptop sleeps.
+   */
+  async scheduleIdleAutoStop(sandboxId) {
+    if (!sandboxId || !this.api?.update || !this.defaults.idleTtlSeconds || this.defaults.idleTtlSeconds <= 0) return
+    try {
+      await this.api.update({
+        sandboxId,
+        updateSandboxRequest: { ttlSeconds: this.defaults.idleTtlSeconds },
+      })
+    } catch {
+      // best-effort idle TTL update
+    }
   }
 
   findAgent(providerId) {
@@ -761,7 +903,11 @@ export class BoatAcpServer {
     this.activeTurns.set(sessionId, { abort, sandboxId: session.sandboxId, conversationId: session.conversationId })
 
     try {
+      if (session.archived) {
+        session = this.store.update(sessionId, { archived: false })
+      }
       session = await this.ensureSandboxRunning(sessionId, session, rawText)
+      await this.extendActiveAutoStop(session.sandboxId)
       this.activeTurns.set(sessionId, { abort, sandboxId: session.sandboxId, conversationId: session.conversationId })
 
       const uploadedPaths = await this.uploadPromptImages(sessionId, session.sandboxId, images)
@@ -904,6 +1050,7 @@ export class BoatAcpServer {
       }
 
       await this.emitUsageUpdate(sessionId, session.sandboxId)
+      await this.scheduleIdleAutoStop(session.sandboxId)
       return { stopReason: result.finalStatus === 'interrupted' ? 'cancelled' : 'end_turn' }
     } catch (error) {
       if (abort.signal.aborted) {
@@ -1333,6 +1480,38 @@ export class BoatAcpServer {
       return true
     }
 
+    if (cmd === '/archive') {
+      const sbId = session.sandboxId
+      try {
+        await this.archiveSession(sessionId)
+        await this.sendAgentText(
+          sessionId,
+          sbId
+            ? `Stopped & snapshotted sandbox \`${sbId}\` and archived this session (snapshot kept 14 days).\n`
+            : 'Archived this session.\n',
+        )
+      } catch (err) {
+        await this.sendAgentText(sessionId, `Failed to archive: ${await formatBoatError(err)}\n`)
+      }
+      return true
+    }
+
+    if (cmd === '/delete') {
+      const sbId = session.sandboxId
+      try {
+        await this.sendAgentText(
+          sessionId,
+          sbId
+            ? `Permanently deleting sandbox \`${sbId}\` and removing this session…\n`
+            : 'Removing this session…\n',
+        )
+        await this.deleteSession(sessionId)
+      } catch (err) {
+        await this.sendAgentText(sessionId, `Failed to delete: ${await formatBoatError(err)}\n`)
+      }
+      return true
+    }
+
     if (cmd === '/snapshot') {
       if (!session.sandboxId) {
         await this.sendAgentText(sessionId, 'No sandbox is attached to this chat.\n')
@@ -1401,6 +1580,7 @@ export class BoatAcpServer {
         })
         await this.sendAgentText(sessionId, `Command exited with code \`${exitCode}\` in \`${session.sandboxId}\`.\n`)
         await this.emitUsageUpdate(sessionId, session.sandboxId)
+        await this.scheduleIdleAutoStop(session.sandboxId)
       } catch (err) {
         await this.notify(sessionId, {
           sessionUpdate: 'tool_call_update',

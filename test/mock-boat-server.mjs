@@ -99,6 +99,32 @@ export function startMockBoatServer({ port = 0, slowDelayMs = 2500 } = {}) {
         return sendJson(res, 200, { ok: true, sandbox: sb })
       }
 
+      if (method === 'PATCH' && sub === '') {
+        const body = await readJson(req)
+        if (body.ttlSeconds !== undefined) sb.ttlSeconds = body.ttlSeconds
+        if (body.name) sb.name = body.name
+        sb.updatedAt = new Date().toISOString()
+        return sendJson(res, 200, { ok: true, sandbox: sb })
+      }
+
+      if (method === 'DELETE' && sub === '') {
+        sandboxes.delete(sandboxId)
+        eventsBySandbox.delete(sandboxId)
+        return sendJson(res, 200, { ok: true, id: sandboxId })
+      }
+
+      if (method === 'POST' && sub === '/stop') {
+        sb.state = 'stopped'
+        sb.updatedAt = new Date().toISOString()
+        return sendJson(res, 200, { ok: true, id: sandboxId, sandbox: sb })
+      }
+
+      if (method === 'POST' && sub === '/resume') {
+        sb.state = 'ready'
+        sb.updatedAt = new Date().toISOString()
+        return sendJson(res, 200, { ok: true, id: sandboxId, sandbox: sb })
+      }
+
       if (method === 'GET' && sub === '/usage') {
         return sendJson(res, 200, { sandboxId, dollars: 0.001, seconds: 10 })
       }
