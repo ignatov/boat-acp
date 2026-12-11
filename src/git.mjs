@@ -15,6 +15,13 @@ async function runGit(cwd, args, timeoutMs = 10000) {
   return stdout
 }
 
+/** Extracts `owner/repo` from a GitHub HTTPS or SSH remote URL, or returns null. */
+export function parseGithubRepo(remoteUrl) {
+  if (typeof remoteUrl !== 'string') return null
+  const m = /(?:github\.com[:/])([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/.exec(remoteUrl.trim())
+  return m ? m[1] : null
+}
+
 /**
  * Detects local git metadata for `cwd` (best-effort; returns null if `cwd` is not a git repository).
  */
@@ -36,7 +43,7 @@ export async function detectGitContext(cwd) {
     } catch {
       // unborn HEAD
     }
-    return { root, repoName, remoteUrl, branch }
+    return { root, repoName, remoteUrl, githubRepo: parseGithubRepo(remoteUrl), branch }
   } catch {
     return null
   }

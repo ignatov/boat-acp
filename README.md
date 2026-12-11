@@ -11,6 +11,7 @@ Run coding agents (`Claude Code`, `Codex`, `pi`, `OpenCode`, `Prime Agent`, `Kim
 - **Native linked pickers in Air:** switch **Agent** (`Claude Code`, `Codex`, `pi`, `OpenCode`, `Prime Agent`, `Kimi Code`, `Mistral Vibe`, `Antigravity`), **Model** (dynamically filtered for the selected agent, with `✓` on connected credentials), **Reasoning** effort, **Machine Size** (`small` / `default` / `large` / `xlarge`), and **Snapshot** mid-session while keeping conversation memory.
 - **Discover all cloud sandboxes (`session/list`):** lists both local Air sessions and live Boat sandboxes (including ones started from CLI or GitHub Actions) so you can open and stream any of them directly.
 - **Live cost tracking (`usage_update`):** reports combined Boat VM + AI usage cost after each turn.
+- **In-dialog onboarding & GitHub repo setup (`/setup`):** on the first turn in a GitHub repo (or via `/setup`), checks connected AI providers and Boat Environment GitHub access. If Boat's GitHub App is installed and the current `owner/repo` is not yet attached, offers a 1-click native permission dialog in Air to attach it automatically (`addEnvironmentRepo`), or shows a direct link to Boat Dashboard.
 - **Project-aware git workflow & auto-clone:** detects local repository/branch from `cwd`, automatically clones `origin` (and checks out your local branch) into `~/<repo>` when starting a fresh VM without a snapshot (`BOAT_AUTO_CLONE=1`), shares workspace context on first turn, and provides `/push` and `/pull [apply]` to sync patches between your local checkout and the cloud VM.
 - **Lifecycle, fork, rename, archive & auto-stop (`session/fork`, `session/set_title`, `session/archive`, `session/delete`, `BOAT_IDLE_TTL`):**
   - Forking a session in Air (`session/fork` or `/fork`) calls `boat fork` to clone the VM disk **and** conversation memory into a second parallel VM — ideal for trying two approaches side-by-side.
@@ -81,6 +82,7 @@ Available directly inside the chat:
 
 | Command | Description |
 | --- | --- |
+| `/setup` | Check Boat auth, connected AI providers, and GitHub repo access (offers 1-click repo attach when GitHub App is installed) |
 | `/agent <id> [model]` | Switch coding agent harness (and optional model) mid-conversation while preserving thread memory |
 | `/status` | Show attached sandbox ID, active agent, local repo, state, size, conversation ID, SSH command, and cost |
 | `/exec <cmd>` | Run a shell command in the cloud sandbox with live-streamed output |

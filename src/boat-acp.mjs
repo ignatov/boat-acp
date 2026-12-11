@@ -25,11 +25,12 @@ import { extractToolLocations, formatToolResultText, formatToolTitle, inferToolK
 
 export { extractToolLocations, formatToolResultText, formatToolTitle, inferToolKind }
 
-const VERSION = '0.5.0'
+const VERSION = '0.6.0'
 
 const VALID_ARCHIVE_FILTERS = new Set(['exclude', 'include', 'only'])
 
 const AVAILABLE_COMMANDS = [
+  { name: 'setup', description: 'Check Boat auth, AI providers, and GitHub repository connection (with 1-click repo attach)' },
   { name: 'agent', description: 'Switch coding agent harness and optional model (keeps thread)', input: { hint: '<claude|codex|pi|opencode|prime|kimi|mistral|antigravity> [model]' } },
   { name: 'status', description: 'Show Boat sandbox status, active agent, repo, SSH command, and cost' },
   { name: 'exec', description: 'Run a shell command in the cloud sandbox', input: { hint: '<command>' } },
@@ -197,7 +198,7 @@ export class BoatAcpServer {
           agentCapabilities: {
             loadSession: true,
             promptCapabilities: { image: true },
-            sessionCapabilities: { list: {}, close: {}, archive: {}, delete: {}, fork: {}, setTitle: {} },
+            sessionCapabilities: { list: {}, close: {}, archive: {}, delete: {}, fork: {}, setTitle: {}, resume: {}, status: {} },
           },
           authMethods: [],
         }
@@ -264,6 +265,13 @@ export class BoatAcpServer {
       })
       .onRequest(methods.agent.session.setTitle, async ctx => {
         return await this.setSessionTitle(ctx.params)
+      })
+      .onRequest(methods.agent.session.resume, async ctx => {
+        await this.refreshCatalog()
+        return await this.resumeSession(ctx.params)
+      })
+      .onRequest(methods.agent.session.status, async ctx => {
+        return this.getSessionStatus(ctx.params?.sessionId)
       })
       .onRequest(methods.agent.session.load, async ctx => {
         await this.refreshCatalog()
@@ -568,6 +576,176 @@ export class BoatAcpServer {
     }
     await this.notify(sessionId, { sessionUpdate: 'session_info_update', title: normalized }).catch(() => {})
     return { title: normalized }
+  }
+
+  /**
+   * Resumes a previously created session without replaying historical chat turns (ACP-RESUME-001/002).
+   * If a cloud turn is still active, subscribes in the background after responding.
+   */
+  async resumeSession(params) {
+    const sessionId = params?.sessionId
+    let session = normalizeSession(this.store.get(sessionId))
+    if (!session) {
+      const syntheticSandboxId = sandboxIdFromSessionId(sessionId)
+      if (!syntheticSandboxId) throw RequestError.sessionNotFound(sessionId)
+      let title = `Boat · ${syntheticSandboxId}`
+      let size = this.defaults.size
+      try {
+        const info = await this.api.get({ sandboxId: syntheticSandboxId })
+        const sb = info?.sandbox || info
+        if (sb?.name) title = `${sb.name} (${syntheticSandboxId})`
+        if (sb?.type) size = sb.type
+      } catch {
+        throw RequestError.sessionNotFound(sessionId)
+      }
+      const cwd = params?.cwd || process.cwd()
+      const gitContext = await detectGitContext(cwd)
+      session = this.store.set(sessionId, {
+        sandboxId: syntheticSandboxId,
+        conversationId: null,
+        archived: false,
+        provider: this.defaults.provider,
+        model: this.defaults.model,
+        thinking: this.defaults.thinking,
+        size,
+        snapshot: this.resolveDefaultSnapshot(),
+        cwd,
+        gitContext,
+        contextHintSent: true,
+        preflightDone: true,
+        title,
+        createdAt: new Date().toISOString(),
+      })
+    } else {
+      this.store.set(sessionId, session)
+    }
+    this.openSessions.add(sessionId)
+    queueMicrotask(() => {
+      this.sendAvailableCommands(sessionId).catch(() => {})
+      if (session.sandboxId) {
+        this.emitUsageUpdate(sessionId, session.sandboxId).catch(() => {})
+        this.attachBackgroundIfRunning(sessionId, session).catch(() => {})
+      }
+    })
+    return { configOptions: this.configOptionsFor(session) }
+  }
+
+  /** Side-effect-free ACP `session/status` check (`open` | `saved`, or `-32002` if unknown). */
+  getSessionStatus(sessionId) {
+    if (this.openSessions.has(sessionId) && this.store.get(sessionId)) {
+      return { status: 'open' }
+    }
+    if (this.store.get(sessionId)) {
+      return { status: 'saved' }
+    }
+    throw RequestError.sessionNotFound(sessionId)
+  }
+
+  /**
+   * Checks Boat account/environment readiness (AI credentials + GitHub repo attachment).
+   * When GitHub is installed on Boat and the current local `owner/repo` is not yet attached to the
+   * active Boat environment, offers a 1-click ACP permission dialog to attach it automatically.
+   */
+  async runSetupPreflight(sessionId, session, { explicit = false } = {}) {
+    const lines = []
+    const creds = [...(this.catalog.connectedCreds || [])]
+    if (explicit) {
+      lines.push(`**Boat Cloud setup check**`)
+      lines.push(`- API: \`${this.auth.apiUrl}\``)
+      lines.push(`- Connected AI credentials: ${creds.length > 0 ? creds.map(c => `\`${c}\``).join(', ') : `none — connect on [Boat Dashboard → Agents](${this.auth.apiUrl}/dashboard?tab=agents)`}`)
+    } else if (creds.length === 0) {
+      lines.push(`*(No AI provider connected in Boat yet — connect one on [Boat Dashboard → Agents](${this.auth.apiUrl}/dashboard?tab=agents).)*`)
+    }
+
+    const githubRepo = session.gitContext?.githubRepo
+    if ((githubRepo || explicit) && this.api?.repos) {
+      try {
+        const reposRes = await this.api.repos()
+        const selected = Array.isArray(reposRes?.selectedRepositories) ? reposRes.selectedRepositories : []
+        const installations = Array.isArray(reposRes?.installations) ? reposRes.installations : []
+        const envId = reposRes?.subenvironmentId || reposRes?.environmentId
+
+        const isSelected = githubRepo && selected.some(r => {
+          const full = typeof r === 'string' ? r : r?.fullName || r?.nameWithOwner || (r?.owner && r?.name ? `${r.owner}/${r.name}` : '')
+          return full.toLowerCase() === githubRepo.toLowerCase()
+        })
+
+        if (explicit) {
+          lines.push(`- GitHub App installations: \`${installations.length}\``)
+          if (githubRepo) {
+            lines.push(`- Current repo \`${githubRepo}\`: ${isSelected ? 'connected ✓' : 'not attached to Boat environment'}`)
+          }
+        }
+
+        if (githubRepo && !isSelected) {
+          // Look for matching repository across Boat's GitHub App installations so we can attach it in 1 click
+          let matchedRepo = null
+          for (const inst of installations) {
+            for (const r of inst?.repositories || []) {
+              const full = r?.fullName || r?.nameWithOwner || (r?.owner && r?.name ? `${r.owner}/${r.name}` : '')
+              if (full.toLowerCase() === githubRepo.toLowerCase()) {
+                matchedRepo = r
+                break
+              }
+            }
+            if (matchedRepo) break
+          }
+
+          if (matchedRepo && envId && this.api?.addEnvironmentRepo && this.connection && !this.connection.signal.aborted) {
+            const toolCallId = `boat-setup-repo-${randomUUID()}`
+            try {
+              const perm = await this.connection.client.request(methods.client.session.requestPermission, {
+                sessionId,
+                toolCall: {
+                  toolCallId,
+                  title: `Connect GitHub repo ${githubRepo} to Boat Environment`,
+                  kind: 'edit',
+                  status: 'pending',
+                  rawInput: { repository: githubRepo, branch: session.gitContext?.branch || undefined },
+                },
+                options: [
+                  { optionId: 'connect', kind: 'allow_once', name: `Add ${githubRepo} to Boat` },
+                  { optionId: 'skip', kind: 'reject_once', name: 'Skip for now' },
+                ],
+              })
+              const choice = perm?.outcome?.outcome === 'selected' ? perm.outcome.optionId : 'skip'
+              if (choice === 'connect') {
+                await this.api.addEnvironmentRepo({
+                  environmentId: envId,
+                  addEnvironmentRepoRequest: {
+                    repositoryId: String(matchedRepo.databaseId ?? matchedRepo.id),
+                    ...(session.gitContext?.branch && session.gitContext.branch !== 'HEAD' ? { baseBranch: session.gitContext.branch } : {}),
+                  },
+                })
+                await this.notify(sessionId, { sessionUpdate: 'tool_call_update', toolCallId, status: 'completed' }).catch(() => {})
+                lines.push(`Connected \`${githubRepo}\` to your Boat environment — cloud agents can now push branches and open PRs.`)
+              } else {
+                await this.notify(sessionId, { sessionUpdate: 'tool_call_update', toolCallId, status: 'failed' }).catch(() => {})
+              }
+            } catch {
+              // client does not support requestPermission or user cancelled
+            }
+          } else if (installations.length === 0) {
+            lines.push(
+              `*(Tip: GitHub is not connected in Boat yet — connect \`${githubRepo}\` on [Boat Dashboard → Environment](${this.auth.apiUrl}/dashboard?tab=environment) so cloud agents can \`git push\` and open PRs.)*`,
+            )
+          } else {
+            lines.push(
+              `*(Tip: \`${githubRepo}\` is not in your Boat GitHub App selection yet — add it on [Boat Dashboard → Environment](${this.auth.apiUrl}/dashboard?tab=environment) or via \`boat env add-repo base ${githubRepo}\`.)*`,
+            )
+          }
+        }
+      } catch {
+        // best-effort preflight
+      }
+    }
+
+    if (!explicit) {
+      this.store.update(sessionId, { preflightDone: true })
+    }
+    if (lines.length > 0) {
+      await this.sendAgentText(sessionId, `${lines.join('\n')}\n\n`)
+    }
   }
 
   /**
@@ -1049,6 +1227,10 @@ export class BoatAcpServer {
       if (session.archived) {
         session = this.store.update(sessionId, { archived: false })
       }
+      if (!session.preflightDone && session.gitContext?.githubRepo) {
+        await this.runSetupPreflight(sessionId, session, { explicit: false })
+        session = normalizeSession(this.store.get(sessionId)) || session
+      }
       session = await this.ensureSandboxRunning(sessionId, session, rawText)
       await this.extendActiveAutoStop(session.sandboxId)
       this.activeTurns.set(sessionId, { abort, sandboxId: session.sandboxId, conversationId: session.conversationId })
@@ -1356,6 +1538,12 @@ export class BoatAcpServer {
     const [rawCmd, ...rest] = text.trim().split(/\s+/)
     const cmd = rawCmd.toLowerCase()
     const arg = rest.join(' ').trim()
+
+    if (cmd === '/setup') {
+      await this.refreshCatalog()
+      await this.runSetupPreflight(sessionId, session, { explicit: true })
+      return true
+    }
 
     if (cmd === '/agent') {
       if (!arg) {

@@ -22,7 +22,7 @@ import {
 } from '../src/boat-acp.mjs'
 import { SessionStore, fetchAgentCatalog } from '../src/config.mjs'
 import { startMockBoatServer } from './mock-boat-server.mjs'
-import { detectGitContext, exportLocalPatch } from '../src/git.mjs'
+import { detectGitContext, exportLocalPatch, parseGithubRepo } from '../src/git.mjs'
 
 test('helper functions parse models, prompt blocks, tool envelopes, locations and error classes', () => {
   assert.deepEqual(parseModelChoice('default'), { provider: 'default', model: 'default' })
@@ -140,6 +140,10 @@ test('git context detection and local patch export', async () => {
     const ctx = await detectGitContext(repoDir)
     assert.equal(ctx.branch, 'feat-demo')
     assert.equal(ctx.remoteUrl, 'https://github.com/example/demo.git')
+    assert.equal(ctx.githubRepo, 'example/demo')
+    assert.equal(parseGithubRepo('git@github.com:ignatov/boat-acp.git'), 'ignatov/boat-acp')
+    assert.equal(parseGithubRepo('https://github.com/ignatov/intellij-erlang'), 'ignatov/intellij-erlang')
+    assert.equal(parseGithubRepo('https://gitlab.com/foo/bar.git'), null)
 
     writeFileSync(join(repoDir, 'a.txt'), 'hello world\n')
     const exported = await exportLocalPatch(repoDir)
@@ -207,9 +211,23 @@ test('offline ACP protocol: capabilities, linked Agent/Model, session/list, synt
   const updatedTtls = []
   const forkedFrom = []
   const commandsRun = []
+  const addedRepos = []
   const mockApi = {
     async listSavedSnapshots() {
       return { snapshots: [{ name: 'dev-warm' }] }
+    },
+    async repos() {
+      return {
+        subenvironmentId: 'env-base-1',
+        selectedRepositories: [],
+        installations: [
+          { repositories: [{ databaseId: '98765', fullName: 'example/demo' }] },
+        ],
+      }
+    },
+    async addEnvironmentRepo({ environmentId, addEnvironmentRepoRequest }) {
+      addedRepos.push({ environmentId, ...addEnvironmentRepoRequest })
+      return { ok: true }
     },
     async sandboxes() {
       return {
@@ -298,6 +316,9 @@ test('offline ACP protocol: capabilities, linked Agent/Model, session/list, synt
     .onNotification(methods.client.session.update, async ctx => {
       updates.push(ctx.params)
     })
+    .onRequest(methods.client.session.requestPermission, async () => {
+      return { outcome: { outcome: 'selected', optionId: 'connect' } }
+    })
     .connect(ndJsonStream(c2s.writable, s2c.readable))
 
   try {
@@ -315,6 +336,8 @@ test('offline ACP protocol: capabilities, linked Agent/Model, session/list, synt
     assert.deepEqual(init.agentCapabilities.sessionCapabilities.delete, {})
     assert.deepEqual(init.agentCapabilities.sessionCapabilities.fork, {})
     assert.deepEqual(init.agentCapabilities.sessionCapabilities.setTitle, {})
+    assert.deepEqual(init.agentCapabilities.sessionCapabilities.resume, {})
+    assert.deepEqual(init.agentCapabilities.sessionCapabilities.status, {})
 
     // session/list includes unattached cloud sandboxes
     const listed = await clientConn.agent.request(methods.agent.session.list, {})
@@ -523,6 +546,38 @@ test('offline ACP protocol: capabilities, linked Agent/Model, session/list, synt
       gitContext: { repoName: 'demo', remoteUrl: 'https://github.com/example/demo.git', branch: 'feat-x' },
     })
     assert.equal(commandsRun.length, 1, 'skipped auto-clone when booting from saved snapshot')
+
+    // 6e. session/status reports open -> close -> saved -> session/resume -> open (without replaying history!)
+    const stOpen = await clientConn.agent.request(methods.agent.session.status, { sessionId: forkedRes.sessionId })
+    assert.equal(stOpen.status, 'open')
+    await clientConn.agent.request(methods.agent.session.close, { sessionId: forkedRes.sessionId })
+    const stSaved = await clientConn.agent.request(methods.agent.session.status, { sessionId: forkedRes.sessionId })
+    assert.equal(stSaved.status, 'saved')
+    const beforeResumeCount = updates.length
+    const resumed = await clientConn.agent.request(methods.agent.session.resume, {
+      sessionId: forkedRes.sessionId,
+      cwd: tempHome,
+      mcpServers: [],
+    })
+    assert.ok(Array.isArray(resumed.configOptions))
+    const replayedHistory = updates
+      .slice(beforeResumeCount)
+      .filter(u => u.sessionId === forkedRes.sessionId && ['user_message_chunk', 'agent_message_chunk'].includes(u.update.sessionUpdate))
+    assert.equal(replayedHistory.length, 0, 'session/resume must not replay history')
+    const stReopened = await clientConn.agent.request(methods.agent.session.status, { sessionId: forkedRes.sessionId })
+    assert.equal(stReopened.status, 'open')
+
+    // 6f. /setup triggers 1-click GitHub repo attach via requestPermission -> addEnvironmentRepo
+    store.update(forkedRes.sessionId, {
+      gitContext: { repoName: 'demo', githubRepo: 'example/demo', branch: 'main', remoteUrl: 'https://github.com/example/demo.git' },
+    })
+    await clientConn.agent.request(methods.agent.session.prompt, {
+      sessionId: forkedRes.sessionId,
+      prompt: [{ type: 'text', text: '/setup' }],
+    })
+    assert.equal(addedRepos.length, 1)
+    assert.equal(addedRepos[0].environmentId, 'env-base-1')
+    assert.equal(addedRepos[0].repositoryId, '98765')
 
     // 7. session/delete permanently deletes the Boat sandbox and hides session under all archive filters
     await clientConn.agent.request(methods.agent.session.delete, { sessionId: 'boat-sandbox-bx_abcd1234' })
